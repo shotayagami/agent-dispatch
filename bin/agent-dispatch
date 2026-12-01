@@ -204,16 +204,35 @@ claude_graph_args() {
     --disallowedTools "mcp__graphify__list_prs mcp__graphify__get_pr_impact mcp__graphify__triage_prs")
 }
 
+# --restricted は利用者の ~/.claude/CLAUDE.md と ~/.claude/rules/*.md も読まない。Codex は ~/.codex/AGENTS.md の指示で読むので、
+# Claude にも本文をシステムプロンプトに足して渡す (2026-12-01 の実測で最初のプロンプトが約 16k トークン増える)。
+# rules の索引が指す ~/.claude/knowledge は読み取りだけを許す。--restricted ではシンボリックリンクの先の実体も書き込みを拒否しておく。
+claude_user_args() {
+  local c="$HOME/.claude" f k out="$WORK/user-instructions.md"
+  CLAUDE_USER_ARGS=()
+  : >"$out"
+  for f in "$c/CLAUDE.md" "$c"/rules/*.md; do
+    [[ -f $f ]] && printf "Contents of %s (user's private global instructions for all projects):\n\n%s\n\n" "$f" "$(<"$f")" >>"$out"
+  done
+  [[ -s $out ]] && CLAUDE_USER_ARGS+=(--append-system-prompt-file "$out")
+  if [[ -d $c/knowledge ]]; then
+    k="$(readlink -f "$c/knowledge")"
+    CLAUDE_USER_ARGS+=(--add-dir "$c/knowledge" --disallowedTools "Edit(/$c/knowledge/**) Write(/$c/knowledge/**) Edit(/$k/**) Write(/$k/**)")
+  fi
+  return 0
+}
+
 # CLI の結果とエラーを別々に扱う。正常な応答内にエラーの語があっても切り替えない。
 claude_result() {  # claude_result <timeout> <arguments...>
   local duration=$1 i; shift
   local -a args=("$@")
   [[ -v CLAUDE_PLUGIN_ARGS ]] || claude_plugin_args
   claude_graph_args
+  claude_user_args
   # --append-system-prompt は 2 つ目が 1 つ目を上書きするので、道具の案内は -p の本文の末尾に足す。
   if (( ${#CLAUDE_GRAPH_ARGS[@]} )); then for i in "${!args[@]}"; do [[ ${args[i]} == -p ]] && args[i+1]+=$GRAPH_NOTE; done; fi
   # --restricted はリポジトリの CLAUDE.md を読まない。作業ディレクトリを --add-dir に重ね、この環境変数で読ませる (@ の取り込みと .claude/CLAUDE.md も読まれる)。
-  CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 timeout "$duration" claude "${args[@]}" --add-dir "$PWD" "${CLAUDE_PLUGIN_ARGS[@]}" "${CLAUDE_GRAPH_ARGS[@]}" --output-format json >"$WORK/claude.json" 2>"$WORK/claude.stderr"
+  CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 timeout "$duration" claude "${args[@]}" --add-dir "$PWD" "${CLAUDE_PLUGIN_ARGS[@]}" "${CLAUDE_GRAPH_ARGS[@]}" "${CLAUDE_USER_ARGS[@]}" --output-format json >"$WORK/claude.json" 2>"$WORK/claude.stderr"
   AI_RC=$?
   cat "$WORK/claude.json" "$WORK/claude.stderr" >>"$LOG"
   jq -r 'select(.is_error == true or (.type == "result" and (.result // "" | test("^(Error: )?(You.?ve hit your ((weekly|daily|session|usage) )?limit|You have (hit|reached) your ((weekly|daily|session|usage) )?limit|Usage limit (reached|exceeded))"; "i")))) | .result // .subtype // empty' "$WORK/claude.json" >"$WORK/ai-errors" 2>/dev/null || :
@@ -321,6 +340,8 @@ $review_bash"
   # 置換後の文字列は引用符で囲む (bash 5.2 は囲まない & を一致した部分に展開する)
   claude_bash='- Bash で実行できるのは git status / git log / git show / git grep / git diff / git ls-files / ls だけで、1 回の呼び出しに 1 つのコマンドを書く (; や && や | でつなぐと、全体が拒否される)。ファイルの中身は Read または git show、検索は Grep または git grep で読む。'
   claude_prompt="${RPROMPT/"$review_bash"/"$claude_bash"}"
+  # 利用者の CLAUDE.md は PR 本文などの前に yomiyasu を呼ばせ、スキルは最終稿を別のファイルに保存させる。書けるファイルは 1 つだけなので止める。
+  claude_prompt+=$'\n- yomiyasu で推敲するときも、最終稿は .agent-review.md だけに書き、ほかのファイルを作らない。Bash で検査スクリプトは動かせないので、スキルにある目視の点検で代える。'
   codex_prompt="${RPROMPT/結果を .agent-review.md に Write で日本語で書いてください。/結果の本文だけを日本語で最終回答として出力してください。}"
   codex_prompt+=$'\nファイルを作成・変更せず、提示済みの .agent-diff.patch を差分の基準として読んでください。'
   # 先の AI が利用上限などで使えなければ、もう片方に切り替える。実装と同じ AI になったときは下で注記する。
@@ -595,7 +616,8 @@ if (( rc != 0 )) && [[ ! -e $IMPL_CODEX_ONLY ]] && unavailable "$AI_RC" "$WORK/a
   IMPLEMENTER=claude; WHO='claude (impl)'
   CLAUDE_PROMPT="$PROMPT
 
-この実行では Bash とネットワークを使えません。ファイルの読み書きだけで作業し、実行できなかった検証は報告してください。"
+この実行では Bash とネットワークを使えません。ファイルの読み書きだけで作業し、実行できなかった検証は報告してください。
+yomiyasu で推敲するときは、最終稿を .agent-impl-report.md に直接書き、ほかのファイルを作らないでください (作ったファイルはコミットに入ります)。検査スクリプトは動かせないので、スキルにある目視の点検で代えてください。"
   if claude_models 20m clean_for_fallback "${CLAUDE_IMPL_MODELS[@]}" -- -p "$CLAUDE_PROMPT" --append-system-prompt "$(ROLE impl)" --restricted --strict-mcp-config \
     --tools "Read,Grep,Glob,Edit,Write,Skill" --allowedTools "Read Grep Glob Edit Write Skill" \
     --permission-mode dontAsk --max-budget-usd 3; then rc=0; else rc=$AI_RC; [[ $rc == 0 ]] && rc=1; fi

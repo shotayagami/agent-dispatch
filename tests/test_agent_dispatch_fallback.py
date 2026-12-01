@@ -34,6 +34,7 @@ if name=='tea':
 if name=='claude':
  with (state/'claude_args.jsonl').open('a') as f: f.write(json.dumps(args)+'\n')
  with (state/'claude_env').open('a') as f: f.write(os.environ.get('CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD','')+' '+os.getcwd()+'\n')
+ if '--append-system-prompt-file' in args: (state/'claude_user_instructions').write_text(pathlib.Path(args[args.index('--append-system-prompt-file')+1]).read_text())
  model=args[args.index('--model')+1] if '--model' in args else ''
  review=any('.agent-diff.patch' in a for a in args)
  if scenario=='spec_fable' and model=='fable':
@@ -170,6 +171,19 @@ class DispatchTest(DispatchFixture):
   r=self.run_dispatch('spec_primary'); self.assertEqual(r.returncode,0,r.stderr)
   args=self.claude_args()[0]; flag,cwd=(self.state/'claude_env').read_text().split('\n')[0].split(' ',1)
   self.assertEqual(flag,'1'); self.assertIn('--restricted',args); self.assertEqual(args[args.index('--add-dir')+1],cwd)
+ def test_claude_gets_the_user_instructions_and_read_only_knowledge(self):
+  c=self.home/'.claude'; (c/'rules').mkdir(parents=True); real=self.root/'knowledge'; real.mkdir(); (c/'knowledge').symlink_to(real)
+  (c/'CLAUDE.md').write_text('USER-RULE-1\n'); (c/'rules/a.md').write_text('RULE-A\n'); (c/'rules/b.md').write_text('RULE-B\n')
+  r=self.run_dispatch('spec_primary'); self.assertEqual(r.returncode,0,r.stderr)
+  args=self.claude_args()[0]; text=(self.state/'claude_user_instructions').read_text()
+  self.assertLess(text.index('USER-RULE-1'),text.index('RULE-A')); self.assertLess(text.index('RULE-A'),text.index('RULE-B'))
+  self.assertIn(f'Contents of {c}/rules/a.md',text); self.assertIn('--append-system-prompt-file',args); self.assertEqual(args[args.index('--append-system-prompt')+1],'role')
+  dirs=[args[i+1] for i,a in enumerate(args) if a=='--add-dir']; self.assertEqual(dirs[1:],[str(c/'knowledge')])
+  denied=' '.join(args[i+1] for i,a in enumerate(args) if a=='--disallowedTools')
+  for p in (c/'knowledge',real): self.assertIn(f'Write(/{p}/**)',denied); self.assertIn(f'Edit(/{p}/**)',denied)
+ def test_claude_runs_without_user_instructions_when_there_are_none(self):
+  r=self.run_dispatch('spec_primary'); self.assertEqual(r.returncode,0,r.stderr)
+  args=self.claude_args()[0]; self.assertNotIn('--append-system-prompt-file',args); self.assertEqual(sum(a=='--add-dir' for a in args),1)
  def test_claude_runs_without_graphify_when_the_build_fails(self):
   args=self.graph_args_with(False)
   self.assertNotIn('--mcp-config',args); self.assertNotIn('mcp__graphify__',args[args.index('-p')+1])
@@ -241,6 +255,11 @@ class DispatchTest(DispatchFixture):
  def test_impl_claude_chain_sonnet_opus_fable(self):
   r=self.run_dispatch('impl_claude_chain'); self.assertEqual(r.returncode,0,r.stderr)
   self.assertEqual([a[a.index('--model')+1] for a in self.claude_args()][:3],['claude-sonnet-5-5','claude-opus-5-5','fable']); self.assertIn('完了: claude (impl)',self.comments())
+  self.assertIn('最終稿を .agent-impl-report.md に直接書き',self.claude_args()[0][self.claude_args()[0].index('-p')+1])
+ def test_claude_review_keeps_the_yomiyasu_draft_in_the_review_file(self):
+  r=self.run_dispatch('impl_fallback'); self.assertEqual(r.returncode,0,r.stderr)
+  review=next(a for a in self.claude_args() if any('.agent-diff.patch' in x for x in a))
+  self.assertIn('最終稿は .agent-review.md だけに書き',review[review.index('-p')+1])
  def test_spec_falls_back_to_claude_fable(self):
   r=self.run_dispatch('spec_fable'); self.assertEqual(r.returncode,0,r.stderr); self.assertEqual([a[a.index('--model')+1] for a in self.claude_args()],['claude-opus-5-5','fable']); self.assertNotIn('codex',self.calls()); self.assertIn('完了: claude (spec)',self.comments())
  def test_impl_codex_only_tries_four_models_in_order(self):
