@@ -19,7 +19,7 @@ GitHub と Gitea の Issue や PR に付けたラベルを、実行ホストで 
 | OS | Debian 13（trixie） |
 | 資源 | 10 コア、メモリ 16 GiB（2026-11-12 時点） |
 | 実行ユーザー | 一般ユーザー 1 つ。ログアウト後も動かすため、linger を有効にしている |
-| 必要なコマンド | `git`、`gh`（2.46.0）、`tea`（0.16.0）、`jq`、`python3`、`node`（nvm の v24）、`codex`、`claude`（Claude Code 2.1.302） |
+| 必要なコマンド | `git`、`gh`（2.46.0）、`tea`（0.16.0）、`jq`、`python3`、`node`（nvm の v24）、`codex`、`claude`（Claude Code 2.1.302）、`graphify`（任意。graphifyy 0.9.114 を `mcp` の extra 付きで入れる） |
 | ログイン | `gh` は GitHub、`tea` は login 名 `gitea-home`（Gitea の管理者トークン）。`codex` と `claude` も各 CLI でログインしておく |
 | 通知 | `~/.env.ntfy-agent` の `NTFY_AGENT_TOKEN` で ntfy に送る |
 | 保存先 | `~/.local/state/agent-dispatch/`（ログ、bare clone、切り替えの状態ファイル）と `~/.worktrees/`（実装用の worktree） |
