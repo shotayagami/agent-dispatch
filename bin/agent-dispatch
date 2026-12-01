@@ -595,7 +595,7 @@ PROMPT="作業ディレクトリは $REPO ($FORGE) の worktree で、ブラン�
 .agent-issue.md に Issue $REPO#$NUM の本文とコメントがあります。コメントにある「## 仕様」に従って実装してください。
 
 - 変更はこの作業ディレクトリの中だけで行う。コミット・push・PR 作成は呼び出し側が行うので、git の操作はしない。
-- ネットワークは使えない。依存の取得が要るテストは実行せず、そのことを報告の「検証」に書く。
+- ネットワークは使えない。依存の取得が要るテストは実行せず、そのことを報告の「検証」に書く。仕様の verify の囲みは、呼び出し側が依存を用意して実行するので、検証を実行できないことだけを理由に「## 判断待ち」を書かない。
 - 仕様にない変更はしない。仕様が曖昧で決められない点や、仕様に「## 判断待ち」が残っている点に掛かる変更は行わない。
 - 終わったら .agent-impl-report.md に日本語で次の形の報告を書く。PR の本文になる。
   ## 実装の報告
@@ -645,9 +645,21 @@ fi
 # 終了条件を実装者の自己申告にしないため、実行はこの script が行う。
 # shortcut: 再試行は Codex だけ。Claude が実装したときは 1 回実行して結果を記録するだけ。必要になったら claude_result でも直させる。
 VERIFY_MAX=2; VERIFY_TRY=0; vrc=3; : > "$WORK/verify.md"
-if [[ -n "$(git status --porcelain=v1 --untracked-files=normal)" ]]; then
+# 検証コマンドが作業ツリーに新しく作ったファイル (coverage/、__pycache__ など) は消す。残すとコミットに入るか、次の着手が途中作業と見なす
+untracked() { git status --porcelain=v1 -z --ignored=matching --untracked-files=normal | python3 -c 'import sys; print("\0".join(sorted(e[3:] for e in sys.stdin.read().split("\0") if e[:2] in ("??", "!!"))), end="")'; }
+verify_once() {
+  local before rc
+  before="$(untracked | tr '\0' '\n')"
+  "$HOME/bin/agent-dispatch-verify" "$WT" "$WT/.agent-issue.md" "$WORK/verify.md" 2>>"$LOG"; rc=$?
+  untracked | tr '\0' '\n' | grep -vxF -f <(printf '%s\n' "$before") | grep -v '^\.agent-' | while IFS= read -r f; do
+    [[ -n $f && $f != /* && $f != *..* ]] && rm -rf -- "./$f" && echo "検証が作ったファイルを消しました: $f" >>"$LOG"
+  done
+  return $rc
+}
+# pr-fix は変更が無くても検証する。レビューの指摘が「検証が通っていない」だけのとき、直すコードが無いまま止まっていた
+if (( PRFIX )) || [[ -n "$(git status --porcelain=v1 --untracked-files=normal)" ]]; then
   while :; do
-    "$HOME/bin/agent-dispatch-verify" "$WT" "$WT/.agent-issue.md" "$WORK/verify.md" 2>>"$LOG"; vrc=$?
+    verify_once; vrc=$?
     (( vrc == 1 && VERIFY_TRY < VERIFY_MAX )) && [[ $IMPLEMENTER == codex ]] || break
     VERIFY_TRY=$((VERIFY_TRY + 1)); count_use; echo "検証に失敗したので実装者に直させます ($VERIFY_TRY/$VERIFY_MAX)" >>"$LOG"
     codex_result 20m -m "$IMPL_USED" -s workspace-write -c 'approval_policy="never"' -C "$WT" -o "$WORK/codex-last.txt" "$PROMPT
@@ -660,11 +672,19 @@ fi
 
 # 変更したファイルを名前で指定して足す (.agent-* は info/exclude で除外済み)
 git ls-files -m -o -d --exclude-standard -z | sort -zu | xargs -0r git add -- 2>>"$LOG"
-if git diff --cached --quiet; then
+NOCHANGE=0
+# pr-fix で直すコードが無く、検証が通ったときは、push せずに報告と検証の結果を PR に書き、レビューを回し直す
+# 報告が無いとき、判断待ちがあるとき、引き継いだ途中作業を戻したときは、これまでどおり止まる
+if (( PRFIX && vrc == 0 )) && [[ -z $PR_SOURCE && -s .agent-impl-report.md ]] && ! grep -q '^## 判断待ち' .agent-impl-report.md && git diff --cached --quiet; then
+  NOCHANGE=1
+elif git diff --cached --quiet; then
   [[ -s .agent-impl-report.md ]] && cp .agent-impl-report.md "$WORK/report.md"
   # 変更がないので、報告と推敲の記録はログへ移す。残すと次の着手が「途中の生成物あり」で止まる
   mkdir -p "$LOG.files/no-change" && for f in .agent-impl-report.md .yomiyasu; do
     [[ -e $f && ! -L $f ]] && mv "$f" "$LOG.files/no-change/" 2>>"$LOG"; done
+  if (( PRFIX )) && [[ -s $WORK/verify.md ]]; then  # 変更が無くても検証の結果は人に見せる
+    printf '\n## 検証 (dispatcher が sandbox で実行)\n\n' >> "$WORK/report.md"; cat "$WORK/verify.md" >> "$WORK/report.md"
+  fi
   if grep -q '^## 判断待ち' "$WORK/report.md" 2>/dev/null; then
     fail "判断待ち: $IMPLEMENTER が実装の前に決めてほしい点を挙げました。worktree $WT を保持しています。" "$WORK/report.md"
   fi
@@ -675,7 +695,7 @@ WF="$(git diff --cached --name-only | grep -E '^\.(github|gitea)/workflows/')" \
   && fail "CI の定義 ($(tr '\n' ' ' <<<"$WF")) を変える変更なので、push していません。worktree $WT を人が確かめてください。"
 [[ -s .agent-impl-report.md ]] || fail "$IMPLEMENTER が報告 (.agent-impl-report.md) を書きませんでした。worktree $WT を確かめてください。"
 case $vrc in
-  0) VERIFY_LINE="検証: 成功 (再実装 $VERIFY_TRY 回)";;
+  0) VERIFY_LINE="検証: 成功 (再実装 $VERIFY_TRY 回)"; (( NOCHANGE )) && VERIFY_LINE="検証: 成功 (コードの変更なし。対象コミット ${PRHEAD:0:12}。push していない)";;
   1) VERIFY_LINE="検証: 失敗 (再実装 $VERIFY_TRY 回でも解消せず。人の確認が必要)";;
   3) VERIFY_LINE="検証: 未実施 (仕様に verify ブロックがない)";;
   4) VERIFY_LINE="検証: 未実施 (sandbox に検証コマンドが無い。再実装はしていない)";;
@@ -684,6 +704,17 @@ case $vrc in
 esac
 { printf '\n## 検証 (dispatcher が sandbox で実行)\n- %s\n\n' "$VERIFY_LINE"; cat "$WORK/verify.md"; } >> .agent-impl-report.md
 
+if (( NOCHANGE )); then
+  # 検証した head が今も PR の head かを確かめてから結果を書く
+  if [[ $FORGE == github ]]; then
+    PRNOW="$(gh pr view "$NUM" --repo "$REPO" --json state,headRefOid --jq '[.state,.headRefOid]|join(" ")')" || fail "PR の状態を確認できませんでした。検証の結果は投稿していません。"
+  else
+    PRNOW="$(tea api --login gitea-home "/repos/$REPO/pulls/$NUM" | jq -er '[.state,.head.sha]|join(" ")')" || fail "PR の状態を確認できませんでした。検証の結果は投稿していません。"
+  fi
+  read -r NOWSTATE NOWHEAD <<<"$PRNOW"
+  [[ ${NOWSTATE,,} == open && $NOWHEAD == "$PRHEAD" ]] || fail "検証のあいだに PR の状態または head が変わりました。検証の結果は投稿していません。"
+  PRNUM=$NUM; PRURL=$URL
+else
 git commit -q -m "feat: $TITLE (#$NUM)" -m "Verification: $VERIFY_LINE" 2>>"$LOG" || fail "コミットに失敗しました。worktree $WT を確かめてください。"
 git fetch -q origin 2>>"$LOG"
 if (( PRFIX )); then
@@ -706,6 +737,7 @@ else
   [[ -n "$(git ls-remote --heads origin "$BR")" ]] && fail "push の直前にブランチ $BR がリモートに現れました。push していません。"
   git push -q -u origin "$BR" 2>>"$LOG" || fail "push に失敗しました。worktree $WT を確かめてください。"
 fi
+fi
 
 { cat .agent-impl-report.md; printf '\nCloses #%s\n' "$NUM"; } > "$WORK/pr.md"
 if (( PRFIX )); then
@@ -724,7 +756,10 @@ review "$PRNUM" "$BASE" ".agent-issue.md に Issue と仕様、.agent-impl-repor
 
 # 作業用ファイルはログの横へ移す (worktree に残ると、マージ後の worktree-cleanup が「無視対象のファイルあり」で保留する)
 mkdir -p "$LOG.files" && mv .agent-* "$LOG.files/" 2>>"$LOG"
+# 変更なしのときは推敲の記録もコミットされずに残るので、次の着手が「途中の生成物あり」で止まらないよう移す
+(( NOCHANGE )) && [[ -d .yomiyasu && ! -L .yomiyasu ]] && mv .yomiyasu "$LOG.files/" 2>>"$LOG"
 printf '完了: %s (impl)。PR: %s\n%s\n%s\n' "$IMPLEMENTER" "$PRURL" "$VERIFY_LINE" "$REVIEW" > "$WORK/done.md"; comment "$WORK/done.md"
 NOTE_TITLE="PR ができました"; (( vrc == 1 )) && NOTE_TITLE="PR ができました (検証失敗)"
+(( NOCHANGE )) && NOTE_TITLE="PR を検証しました (変更なし)"
 agent-notify "$NOTE_TITLE: $REPO#$NUM" "$TITLE / $VERIFY_LINE / $REVIEW" "$PRURL"
 echo "完了: $PRURL"
