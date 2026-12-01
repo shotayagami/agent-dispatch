@@ -151,6 +151,45 @@ class PrepareTest(unittest.TestCase):
         finally:
             os.environ['HOME'] = old
         self.assertFalse((self.wt / 'node_modules').exists())
+    def run_with_setup(self, setup, block):
+        self.m.prepare = lambda wt, cmds, notes: setup
+        (self.r / 'issue.md').write_text(f'{F}verify\n{block}\n{F}\n')
+        return self.m.main(str(self.wt), str(self.r / 'issue.md'), str(self.r / 'out.md')), (self.r / 'out.md').read_text()
+    def test_startup_step_and_env_reach_each_command(self):
+        rc, rep = self.run_with_setup(([], '', [('DATABASE_URL', 'postgres://x@//tmp/pg/x')], 'touch /tmp/started\n'),
+                                      'test -e /tmp/started && test "$DATABASE_URL" = postgres://x@//tmp/pg/x\nrm /tmp/started')
+        self.assertEqual(rc, 0, rep)
+    def test_database_that_cannot_start_is_an_environment_problem(self):
+        rc, rep = self.run_with_setup(([], '', [], f'echo "{self.m.PG_START_MESSAGE}"; exit {self.m.PG_START_FAILED}\n'), 'true')
+        self.assertEqual(rc, 4, rep)
+    def test_exit_125_from_the_command_itself_is_a_failure(self):
+        rc, rep = self.run_with_setup(([], '', [], ''), "echo x | xargs sh -c 'kill -9 $$'")
+        self.assertEqual(rc, 1, rep)
+    def fake_postgres(self, keep_old, fresh_old=True):
+        home = self.r / 'home'; fake = self.r / 'fakebin'; fake.mkdir()
+        (fake / 'apt-cache').write_text('#!/bin/sh\necho "Version: 2"\n'); (fake / 'apt-get').write_text('#!/bin/sh\nexit 100\n')
+        for f in fake.iterdir(): f.chmod(0o755)
+        root = home / '.cache/agent-verify/.postgresql'
+        if keep_old:
+            old = root / 'pg-1'
+            for f in ('root/usr/lib/postgresql/17/bin/initdb', 'root/usr/lib/x86_64-linux-gnu/libpq.so.5', '.complete'):
+                (old / f).parent.mkdir(parents=True, exist_ok=True); (old / f).touch()
+        env = {**os.environ, 'HOME': str(home), 'PATH': f'{fake}:{os.environ["PATH"]}'}
+        old_env = dict(os.environ); os.environ.update(env)
+        try:
+            self.m.PG_REPOS = {'app': 'DATABASE_URL'}
+            notes = self.m.Notes(); return self.m.prepare_postgres('app', notes), notes, root
+        finally:
+            os.environ.clear(); os.environ.update(old_env)
+    def test_postgres_falls_back_to_the_kept_version_when_download_fails(self):
+        self.m.MIN_FREE = 0
+        (extra, env, pre), notes, root = self.fake_postgres(True)
+        self.assertEqual(extra[1], str(root / 'pg-1')); self.assertIn('保管済みの 1 を使いました', ''.join(notes))
+        self.assertEqual(env, [('DATABASE_URL', 'postgres://app@//tmp/pg/app')]); self.assertIn('initdb', pre)
+        self.assertEqual(sorted(p.name for p in root.glob('pg-*')), ['pg-1'])
+    def test_postgres_download_failure_without_a_kept_version_raises(self):
+        self.m.MIN_FREE = 0
+        with self.assertRaises(self.m.PrepError): self.fake_postgres(False)
     def test_prune_removes_only_stale_store_entries(self):
         s = self.r / 'store'; old, new, other = s / ('npm-' + 'a' * 64), s / ('py-' + 'b' * 64), s / 'keep'
         for d in (old, new, other): d.mkdir(parents=True); (d / '.complete').touch()
