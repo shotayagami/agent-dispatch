@@ -155,6 +155,19 @@ class DispatchTest(DispatchFixture):
  def test_claude_skips_a_listed_plugin_disabled_in_settings(self):
   dirs,_,c=self.plugin_dirs_with(False)
   self.assertEqual(dirs,[str(c/'skills/yomiyasu')])
+ def graph_args_with(self,builds):
+  g=self.bin/'graphify'; g.write_text('#!/usr/bin/python3\nimport os,sys,pathlib\n'+('o=pathlib.Path(os.environ["GRAPHIFY_OUT"]); o.mkdir(parents=True,exist_ok=True); (o/"graph.json").write_text("{}")\n' if builds else 'sys.exit(1)\n')); g.chmod(0o755)
+  r=self.run_dispatch('spec_primary'); self.assertEqual(r.returncode,0,r.stderr)
+  return self.claude_args()[0]
+ def test_claude_gets_graphify_tools_when_the_graph_builds(self):
+  args=self.graph_args_with(True)
+  self.assertIn('--mcp-config',args); self.assertTrue(args[args.index('--mcp-config')+1].endswith('/graphify-mcp.json'))
+  allowed=' '.join(args[i+1] for i,a in enumerate(args) if a=='--allowedTools'); self.assertIn('mcp__graphify__query_graph',allowed); self.assertNotIn('list_prs',allowed)
+  self.assertIn('mcp__graphify__list_prs',args[args.index('--disallowedTools')+1])
+  self.assertIn('query_graph で関係するノードを探し',args[args.index('-p')+1])
+ def test_claude_runs_without_graphify_when_the_build_fails(self):
+  args=self.graph_args_with(False)
+  self.assertNotIn('--mcp-config',args); self.assertNotIn('mcp__graphify__',args[args.index('-p')+1])
  def test_base_branch_state_sets_start_point_and_pr_base(self):
   src=self.root/'source'; self.git('push','-q','origin','main:dev',cwd=src)
   (self.state/'agent-dispatch').mkdir(exist_ok=True); (self.state/'agent-dispatch/base-branch').write_text('gitea:other/repo main\ngitea:gitea/proj dev\n')

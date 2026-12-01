@@ -183,11 +183,36 @@ claude_plugin_args() {
   return 0
 }
 
+# graphify のグラフを作業ディレクトリの外 ($WORK) に作り、読み取りの道具だけを MCP で渡す。
+# Claude には Bash が無いので CLI は呼べず、--restricted はリポジトリの CLAUDE.md の graphify の節も読まない。
+# PR を扱う道具 (gh を呼ぶ) は外す。graphify が無いかグラフを作れなければ、渡さずに続ける。
+GRAPH_TOOLS="mcp__graphify__query_graph mcp__graphify__get_node mcp__graphify__get_section mcp__graphify__get_neighbors mcp__graphify__get_community mcp__graphify__god_nodes mcp__graphify__graph_stats mcp__graphify__shortest_path"
+GRAPH_NOTE='
+
+- graphify の道具 (mcp__graphify__*) で、このリポジトリのコードのグラフを読める。コードを調べるときは、Grep やファイルの読み込みの前に query_graph で関係するノードを探し、ファイルは位置の分かった行だけを読む。'
+claude_graph_args() {
+  local g="$WORK/graphify-out" bin py
+  CLAUDE_GRAPH_ARGS=()
+  bin="$(command -v graphify)" || return 0
+  # 毎回作り直す (2 回目からは差分だけで、icstv で約 12 秒)。impl の後のレビューで変更を反映するため。
+  if ! GRAPHIFY_OUT="$g" timeout 3m graphify update "$PWD" >>"$LOG" 2>&1 || [[ ! -s $g/graph.json ]]; then
+    echo "graphify のグラフを作れなかったので、Claude に渡しません" >>"$LOG"; return 0
+  fi
+  py="$(head -1 "$(readlink -f "$bin")")"; py="${py#\#!}"
+  jq -n --arg py "$py" --arg g "$g" '{mcpServers: {graphify: {command: $py, args: ["-m", "graphify.serve", "\($g)/graph.json"], env: {GRAPHIFY_OUT: $g}}}}' >"$WORK/graphify-mcp.json"
+  CLAUDE_GRAPH_ARGS=(--mcp-config "$WORK/graphify-mcp.json" --allowedTools "$GRAPH_TOOLS"
+    --disallowedTools "mcp__graphify__list_prs mcp__graphify__get_pr_impact mcp__graphify__triage_prs")
+}
+
 # CLI の結果とエラーを別々に扱う。正常な応答内にエラーの語があっても切り替えない。
 claude_result() {  # claude_result <timeout> <arguments...>
-  local duration=$1; shift
+  local duration=$1 i; shift
+  local -a args=("$@")
   [[ -v CLAUDE_PLUGIN_ARGS ]] || claude_plugin_args
-  timeout "$duration" claude "$@" "${CLAUDE_PLUGIN_ARGS[@]}" --output-format json >"$WORK/claude.json" 2>"$WORK/claude.stderr"
+  claude_graph_args
+  # --append-system-prompt は 2 つ目が 1 つ目を上書きするので、道具の案内は -p の本文の末尾に足す。
+  if (( ${#CLAUDE_GRAPH_ARGS[@]} )); then for i in "${!args[@]}"; do [[ ${args[i]} == -p ]] && args[i+1]+=$GRAPH_NOTE; done; fi
+  timeout "$duration" claude "${args[@]}" "${CLAUDE_PLUGIN_ARGS[@]}" "${CLAUDE_GRAPH_ARGS[@]}" --output-format json >"$WORK/claude.json" 2>"$WORK/claude.stderr"
   AI_RC=$?
   cat "$WORK/claude.json" "$WORK/claude.stderr" >>"$LOG"
   jq -r 'select(.is_error == true or (.type == "result" and (.result // "" | test("^(Error: )?(You.?ve hit your ((weekly|daily|session|usage) )?limit|You have (hit|reached) your ((weekly|daily|session|usage) )?limit|Usage limit (reached|exceeded))"; "i")))) | .result // .subtype // empty' "$WORK/claude.json" >"$WORK/ai-errors" 2>/dev/null || :
