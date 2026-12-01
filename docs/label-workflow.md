@@ -86,7 +86,7 @@ GitHub と Gitea の Issue や PR にラベルを付けると、実行ホスト�
 - 基準ブランチが、既定ブランチか、`base-branch` にそのリポジトリの行として書いたブランチである。
 - リモートのブランチ先頭が PR の head と一致している。
 
-PR 専用の worktree（`~/.worktrees/<repo>-pr-<番号>`）で、PR 本文と利用者のコメントにあるレビュー指摘を修正する。push の直前に PR の状態を測り直し、head が変わっていれば push しない。push は fast-forward のみで、`--force-with-lease` に PR の head を指定する。
+PR 専用の worktree（`~/.worktrees/<repo>-pr-<番号>`）で、PR 本文と利用者のコメントにあるレビュー指摘を修正する。PR の本文か利用者のコメントに「Closes #N」(Fixes、Resolves も同じ) があれば、その Issue の本文と利用者のコメントを `.agent-issue.md` の先頭に足す。対象は 3 件までである。仕様と ` ```verify ` の囲みは Issue の側にあるので、pr-fix でも実装後の検証が動く。検証には最後の囲みを使うので、PR のコメントに囲みを書けば、そちらが優先される。push の直前に PR の状態を測り直し、head が変わっていれば push しない。push は fast-forward のみで、`--force-with-lease` に PR の head を指定する。
 
 元のブランチ（`feat/issue-<番号>`）の worktree に未コミットの変更がある場合は、元を変更せずにスナップショットを取り、専用 worktree に引き継ぐ。PR 専用 worktree に前回の途中変更が残っていれば、内容を記録して再開する。引き継ぎ中に元の内容が変わった場合や、作業元が複数ある場合は、変更を保持したまま中断する。無視対象のファイルは移動も削除もしない。
 

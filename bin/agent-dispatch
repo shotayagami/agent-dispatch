@@ -142,13 +142,29 @@ trap 'fail "時間切れか停止の指示で止められました。ログは�
 SKIP='(利用者以外が書いたため省略)'
 if [[ $FORGE == github ]]; then
   ME="$(gh api user --jq .login)" || fail "GitHub のログイン名を取得できませんでした。"
-  if [[ $LABEL == agent:pr-fix ]]; then VIEW=pr; else VIEW=issue; fi
-  gh "$VIEW" view "$NUM" --repo "$REPO" --json title,body,author,comments \
-    | jq -r --arg me "$ME" --arg skip "$SKIP" '"# \(.title)\n\n\(if .author.login == $me then .body else $skip end)\n" + ([.comments[] | select(.author.login == $me) | "\n---\nコメント (\(.author.login), \(.createdAt)):\n\(.body)"] | join("\n"))' > "$WORK/issue.md"
 else
   ME="$(tea api --login gitea-home /user | jq -er .login)" || fail "Gitea のログイン名を取得できませんでした。"
-  { tea api --login gitea-home "/repos/$REPO/issues/$NUM" | jq -r --arg me "$ME" --arg skip "$SKIP" '"# \(.title)\n\n\(if .user.login == $me then .body else $skip end)\n"'
-    tea api --login gitea-home "/repos/$REPO/issues/$NUM/comments" | jq -r --arg me "$ME" '.[] | select(.user.login == $me) | "\n---\nコメント (\(.user.login), \(.created_at)):\n\(.body)"'; } > "$WORK/issue.md"
+fi
+fetch_issue() {  # fetch_issue <番号> <issue|pr>
+  if [[ $FORGE == github ]]; then
+    gh "$2" view "$1" --repo "$REPO" --json title,body,author,comments \
+      | jq -r --arg me "$ME" --arg skip "$SKIP" '"# \(.title)\n\n\(if .author.login == $me then .body else $skip end)\n" + ([.comments[] | select(.author.login == $me) | "\n---\nコメント (\(.author.login), \(.createdAt)):\n\(.body)"] | join("\n"))'
+  else
+    tea api --login gitea-home "/repos/$REPO/issues/$1" | jq -r --arg me "$ME" --arg skip "$SKIP" '"# \(.title)\n\n\(if .user.login == $me then .body else $skip end)\n"' &&
+    tea api --login gitea-home "/repos/$REPO/issues/$1/comments" | jq -r --arg me "$ME" '.[] | select(.user.login == $me) | "\n---\nコメント (\(.user.login), \(.created_at)):\n\(.body)"'
+  fi
+}
+if [[ $LABEL == agent:pr-fix ]]; then VIEW=pr; else VIEW=issue; fi
+fetch_issue "$NUM" "$VIEW" > "$WORK/issue.md"
+# pr-fix では、PR の本文とコメント (利用者のものだけ) にある「Closes #N」の Issue を前に足す。仕様と verify の囲みはそちらにある。
+# 検証は最後の verify の囲みを使うので、PR のコメントに書いた verify があれば、そちらが優先される
+if [[ $VIEW == pr ]]; then
+  for n in $(grep -ioE '\b(close[sd]?|fix(e[sd])?|resolve[sd]?) +#[0-9]+' "$WORK/issue.md" | grep -oE '[0-9]+$' | sort -un | head -3); do
+    [[ $n == "$NUM" ]] && continue
+    { printf '# 関連する Issue #%s (PR の Closes から)\n\n' "$n"; fetch_issue "$n" issue; printf '\n---\n\n'; } >> "$WORK/linked.md" \
+      || fail "PR が閉じる Issue #$n の内容を取得できませんでした。"
+  done
+  if [[ -s $WORK/linked.md ]]; then cat "$WORK/linked.md" "$WORK/issue.md" > "$WORK/issue-linked.md" && mv "$WORK/issue-linked.md" "$WORK/issue.md"; fi
 fi
 
 ROLE() { sed '1,/^---$/{/^---$/!d};1,/^---$/d' "$HOME/.claude/agents/$1.md"; }   # frontmatter を除いた本文
@@ -592,7 +608,7 @@ PROMPT="作業ディレクトリは $REPO ($FORGE) の worktree で、ブラン�
 - 実装を進められない理由があれば、ファイルは変えずに、報告の後に「## 判断待ち」の節 (操作 / 必要な理由 / 選択肢 (推奨に「推奨」) / 実行するときに測り直すこと / 待つ間に進める作業) を書く。
 - 拒否された操作は、言い換えて再試行しない。"
 if (( PRFIX )); then
-  PROMPT="作業ディレクトリは $REPO ($FORGE) の PR #$NUM の head $PRHEAD の作業ツリーです。.agent-issue.md の PR 本文と利用者のコメントにあるレビュー指摘を修正してください。
+  PROMPT="作業ディレクトリは $REPO ($FORGE) の PR #$NUM の head $PRHEAD の作業ツリーです。.agent-issue.md の PR 本文と利用者のコメントにあるレビュー指摘を修正してください。PR が閉じる Issue があれば、その本文と仕様も .agent-issue.md の先頭にあります。
 $PROMPT"
   if (( PR_RESUME )); then
     PROMPT="前回の途中変更がこの worktree に残っています。既存の変更と生成物を読み取り、破棄せずに引き継いでください。

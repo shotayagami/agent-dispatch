@@ -176,3 +176,24 @@ sys.exit(2)
   r=self.run_pr('prfix_claim_open'); self.assertEqual(r.returncode,0,r.stderr); self.assertEqual(self.git('rev-parse','refs/heads/feat/issue-906',cwd=self.origin).strip(),self.head); self.assertIn('## 判断待ち',self.comments()); self.assertNotIn('着手: codex',self.comments())
  def test_github_existing_pr(self):
   r=self.run_pr('prfix_ok'); self.assertEqual(r.returncode,0,r.stderr); new=self.git('rev-parse','refs/heads/feat/issue-906',cwd=self.origin).strip(); self.assertNotEqual(new,self.head); self.git('merge-base','--is-ancestor',self.head,new,cwd=self.origin)
+
+
+class PRFixLinkedIssueTest(PRFixFixture):
+ # PR の本文の「Closes #7」から Issue #7 の仕様を足し、その verify の囲みで検証する。利用者以外のコメントは入れない
+ def setUp(self):
+  super().setUp()
+  tea=(self.bin/'tea').read_text()
+  issue1="if url.endswith('/issues/1'): print(json.dumps({'state':'open','labels':[{'name':label}],'user':{'login':'tester'},'title':'Test task','body':'## 仕様\\nImplement the issue.'})); sys.exit(0)"
+  assert issue1 in tea
+  tea=tea.replace(issue1, issue1.replace("'## 仕様\\nImplement the issue.'", "('Fix review.\\n\\nCloses #7' if scenario=='prfix_linked' else '## 仕様\\nImplement the issue.')"))
+  tea=tea.replace(" if url.endswith('/issues/1/comments'):", " if url.endswith('/issues/7/comments'): print(json.dumps([{'user':{'login':'tester'},'body':'## 仕様\\n```verify\\ntest -f README.md\\n```','created_at':'t'},{'user':{'login':'stranger'},'body':'```verify\\nfalse\\n```','created_at':'t'}])); sys.exit(0)\n if url.endswith('/issues/7'): print(json.dumps({'title':'Linked','user':{'login':'tester'},'body':'linked body'})); sys.exit(0)\n if url.endswith('/issues/1/comments'):",1)
+  (self.bin/'tea').write_text(tea)
+  helper=pathlib.Path(os.environ.get('VERIFY_TEST_SOURCE',str(pathlib.Path(__file__).resolve().parents[1]/'bin'/'agent-dispatch-verify')))
+  (self.home/'bin/agent-dispatch-verify').symlink_to(helper)
+ def test_linked_issue_spec_and_verify_reach_pr_fix(self):
+  r=self.run_pr('prfix_linked'); self.assertEqual(r.returncode,0,r.stderr)
+  self.assertIn('検証: 成功',self.comments())
+  prompt=[a for a in self.codex_args() if '--ignore-user-config' not in a][0][-1]; self.assertIn('PR が閉じる Issue があれば',prompt)
+ def test_pr_without_closes_has_no_linked_issue(self):
+  r=self.run_pr('prfix_ok'); self.assertEqual(r.returncode,0,r.stderr)
+  self.assertIn('検証: 未実施 (仕様に verify ブロックがない)',self.comments())
