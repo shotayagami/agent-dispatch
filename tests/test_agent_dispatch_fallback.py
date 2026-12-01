@@ -181,6 +181,10 @@ class DispatchTest(DispatchFixture):
   dirs=[args[i+1] for i,a in enumerate(args) if a=='--add-dir']; self.assertEqual(dirs[1:],[str(c/'knowledge')])
   denied=' '.join(args[i+1] for i,a in enumerate(args) if a=='--disallowedTools')
   for p in (c/'knowledge',real): self.assertIn(f'Write(/{p}/**)',denied); self.assertIn(f'Edit(/{p}/**)',denied)
+ def test_claude_logs_when_graphify_is_not_on_path(self):
+  r=self.run_dispatch('spec_primary'); self.assertEqual(r.returncode,0,r.stderr)
+  self.assertNotIn('--mcp-config',self.claude_args()[0])
+  self.assertIn('graphify が PATH に無い',''.join(p.read_text() for p in (self.state/'agent-dispatch').glob('*.log')))
  def test_claude_runs_without_user_instructions_when_there_are_none(self):
   r=self.run_dispatch('spec_primary'); self.assertEqual(r.returncode,0,r.stderr)
   args=self.claude_args()[0]; self.assertNotIn('--append-system-prompt-file',args); self.assertEqual(sum(a=='--add-dir' for a in args),1)
