@@ -260,6 +260,7 @@ class DispatchTest(DispatchFixture):
   r=self.run_dispatch('impl_claude_chain'); self.assertEqual(r.returncode,0,r.stderr)
   self.assertEqual([a[a.index('--model')+1] for a in self.claude_args()][:3],['claude-sonnet-5-5','claude-opus-5-5','fable']); self.assertIn('完了: claude (impl)',self.comments())
   self.assertIn('最終稿を .agent-impl-report.md に直接書き',self.claude_args()[0][self.claude_args()[0].index('-p')+1])
+  self.assertIn('検証を通すために検査を弱めない',self.claude_args()[0][self.claude_args()[0].index('-p')+1])
  def test_claude_review_keeps_the_yomiyasu_draft_in_the_review_file(self):
   r=self.run_dispatch('impl_fallback'); self.assertEqual(r.returncode,0,r.stderr)
   review=next(a for a in self.claude_args() if any('.agent-diff.patch' in x for x in a))
