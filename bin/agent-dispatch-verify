@@ -4,15 +4,16 @@
 使い方: agent-dispatch-verify <worktree> <issue.md> <報告の出力先>
   issue.md の最後の ```verify ブロックを読み、1 行 1 コマンドを worktree で順に実行する。
   終了コード: 0 = 全件成功 / 1 = 失敗あり / 3 = verify ブロックなし (検証しなかった) /
-  4 = 失敗がすべて「コマンドが無い」(終了コード 127) で、実装ではなく sandbox の環境の問題 /
+  4 = 失敗がすべて「コマンドが無い」(終了コード 127) か「PostgreSQL を起動できない」(125) で、実装ではなく sandbox の環境の問題 /
   5 = 依存を用意できなかった (検証コマンドは実行していない)
 コマンドは AI が書いた仕様の文面なので、資格情報のある HOME もネットワークも見せない。
 依存 (npm の package-lock.json、Python の requirements) は、実行の前に別の sandbox で用意して読み取り専用で見せる。
 用意する sandbox はネットワークだけを使え、HOME も worktree も見えない。lockfile と requirements を検査してから、
 その 2 つ (と package.json) だけを写して入れる。用意した一式は ~/.cache/agent-verify/<repo>/ に内容のハッシュで保管する。
+PG_REPOS のリポジトリでは、展開した PostgreSQL を読み取り専用で見せ、各コマンドの前に sandbox の /tmp で起動する。
 shortcut: worktree の .git はリポジトリ外を指すので sandbox 内の git は動かない。git が要る検証は仕様に書かない。
 """
-import fcntl, hashlib, json, os, re, shutil, stat, subprocess, sys, time
+import fcntl, glob, hashlib, json, os, re, shlex, shutil, stat, subprocess, sys, time
 
 MAX_COMMANDS, TIMEOUT, TAIL = 10, 300, 40
 FETCH_TIMEOUT, FETCH_MEMORY, KEEP_DAYS, MIN_FREE = 600, '4G', 14, 5 << 30
@@ -22,6 +23,12 @@ PYPI_INDEX = 'https://pypi.org/simple'
 # AGENT_VERIFY_PYTHON_REQS に「リポジトリ名=requirements のパス」をカンマで区切って書く (例: app=server/requirements-dev.txt)。
 # wheel だけで入らない依存があるリポジトリは書かない (--only-binary で入れるため)。
 PYTHON_REQS = dict(x.split('=', 1) for x in os.environ.get('AGENT_VERIFY_PYTHON_REQS', '').split(',') if '=' in x)
+# PostgreSQL が要るリポジトリと、接続先を渡す環境変数。各コマンドの前に、sandbox の /tmp で使い捨ての PostgreSQL を起動する
+# AGENT_VERIFY_PG に「リポジトリ名=環境変数名」をカンマで区切って書く (例: app=DATABASE_URL)。
+PG_REPOS = dict(x.split('=', 1) for x in os.environ.get('AGENT_VERIFY_PG', '').split(',') if '=' in x)
+PG_PACKAGES = ('postgresql-17', 'postgresql-client-17', 'libpq5')
+PG_START_FAILED = 125  # PostgreSQL を起動できなかった。実装ではなく環境の問題として数える
+PG_START_MESSAGE = 'PostgreSQL を起動できませんでした'
 NPMRC_KEYS = {'legacy-peer-deps'}  # リポジトリの .npmrc で許す設定 (値は true か false)
 MAX_FILE = 50 << 20
 REQ_LINE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._ -]+\])?\s*'
@@ -57,7 +64,7 @@ def base_binds():
     return args, (os.path.dirname(node) + ':' if node else '') + '/usr/local/bin:/usr/bin:/bin'
 
 
-def sandbox(worktree, cmd, extra=(), path_prefix='', env=()):
+def sandbox(worktree, cmd, extra=(), path_prefix='', env=(), pre=''):
     args, path = base_binds()
     # 依存は worktree の bind の後に重ねる (先に重ねると worktree の bind に隠れる)
     args += ['--bind', worktree, worktree] + list(extra)
@@ -65,7 +72,7 @@ def sandbox(worktree, cmd, extra=(), path_prefix='', env=()):
              '--setenv', 'PATH', path_prefix + path, '--setenv', 'LANG', 'C.UTF-8']
     for k, v in env:
         args += ['--setenv', k, v]
-    args += ['bash', '-c', cmd]
+    args += ['bash', '-c', pre + cmd]
     try:
         p = subprocess.run(args, capture_output=True, text=True, errors='replace', timeout=TIMEOUT)
         return p.returncode, (p.stdout + p.stderr)
@@ -300,24 +307,83 @@ def prepare_python(worktree, rel, store, notes):
     return ['--ro-bind', venv, venv, '--setenv', 'VIRTUAL_ENV', venv], venv + '/bin:'
 
 
+def prepare_postgres(repo, notes):
+    """Debian の PostgreSQL を apt-get download と dpkg -x で展開して保管し、起動の手順と接続先を返す。
+    取得するパッケージは決まっていて worktree の内容に依らないので、別の sandbox には入れない (apt が署名を検査する)。"""
+    root = os.path.join(os.path.expanduser('~'), '.cache', 'agent-verify', '.postgresql')
+    os.makedirs(root, exist_ok=True)
+    with open(os.path.join(root, '.lock'), 'w') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        ver = re.search(r'^Version: (\S+)$', version(['apt-cache', 'show', '--no-all-versions', PG_PACKAGES[0]]), re.M)
+        if not ver:
+            raise PrepError(f'apt で {PG_PACKAGES[0]} の版を調べられません。')
+        d = os.path.join(root, 'pg-' + re.sub(r'[^A-Za-z0-9.+~-]', '_', ver.group(1)))
+        if ready(d):
+            notes.append(f'- 依存: PostgreSQL {ver.group(1)} を保管から使いました。')
+        else:
+            start = time.time()
+            try:
+                debs = os.path.join(d, 'debs')
+                os.makedirs(debs)
+                p = subprocess.run(['timeout', str(FETCH_TIMEOUT), 'apt-get', 'download', *PG_PACKAGES], cwd=debs, capture_output=True, text=True, errors='replace')
+                if p.returncode:
+                    raise PrepError(f'apt-get download が終了コード {p.returncode} で失敗しました:\n' + '\n'.join((p.stdout + p.stderr).rstrip().splitlines()[-TAIL:]))
+                for f in sorted(glob.glob(os.path.join(debs, '*.deb'))):
+                    subprocess.run(['dpkg', '-x', f, os.path.join(d, 'root')], check=True, capture_output=True)
+                shutil.rmtree(debs)
+                open(os.path.join(d, '.complete'), 'w').close()
+                notes.append(f'- 依存: PostgreSQL {ver.group(1)} を用意しました ({time.time() - start:.0f} 秒)。')
+            except (PrepError, OSError, subprocess.SubprocessError) as e:
+                # 新しい版を取れなくても、前に展開した版があればそれで続ける (DB を使わない検証まで止めない)
+                shutil.rmtree(d, ignore_errors=True)
+                kept = sorted((x for x in glob.glob(os.path.join(root, 'pg-*')) if os.path.exists(os.path.join(x, '.complete'))),
+                              key=lambda x: os.path.getmtime(os.path.join(x, '.complete')))
+                if not kept:
+                    raise
+                d = kept[-1]
+                os.utime(os.path.join(d, '.complete'))
+                notes.append(f'- 依存: PostgreSQL {ver.group(1)} を取得できなかったので、保管済みの {os.path.basename(d)[3:]} を使いました ({str(e).splitlines()[0]})。')
+        limit = time.time() - 86400
+        for old in glob.glob(os.path.join(root, 'pg-*')):  # 版が上がった古い展開は、1 日使われなければ消す (実行中の検証が重ねていることがある)
+            mark = os.path.join(old, '.complete')
+            if old != d and (not os.path.exists(mark) or os.path.getmtime(mark) < limit):
+                shutil.rmtree(old, ignore_errors=True)
+    bins = glob.glob(os.path.join(d, 'root/usr/lib/postgresql/*/bin/initdb'))
+    libs = glob.glob(os.path.join(d, 'root/usr/lib/*/libpq.so.5'))
+    if not bins or not libs:
+        raise PrepError('展開した PostgreSQL に initdb か libpq が見つかりません。')
+    b, lib, user, sock = os.path.dirname(bins[0]), os.path.dirname(libs[0]), re.sub(r'[^a-z0-9_]', '_', repo.lower()), '/tmp/pg'
+    run = f'LD_LIBRARY_PATH={shlex.quote(lib)} {shlex.quote(b)}'
+    # postgres の LD_LIBRARY_PATH は起動の手順の中だけに付け、検証コマンドには渡さない。サーバーは bwrap の終了で一緒に止まる
+    pre = (f'{{ mkdir -p {sock} && {run}/initdb -D /tmp/pgdata -U {user} -A trust --no-sync'
+           f' && {run}/pg_ctl -D /tmp/pgdata -s -w -l /tmp/pg.log -o "-k {sock} -c listen_addresses= -c fsync=off -c synchronous_commit=off -c full_page_writes=off" start'
+           f' && {run}/createdb -h {sock} -U {user} {user}; }} >/tmp/pg-init.log 2>&1'
+           f' || {{ echo "{PG_START_MESSAGE}"; tail -n 20 /tmp/pg-init.log /tmp/pg.log 2>/dev/null; exit {PG_START_FAILED}; }}\n')
+    return ['--ro-bind', d, d], [(PG_REPOS[repo], f'postgres://{user}@/{sock}/{user}')], pre
+
+
 def prepare(worktree, cmds, notes):
-    """依存を用意し、検証の sandbox に足す bwrap の引数と PATH の先頭を返す。用意できなければ PrepError。"""
+    """依存を用意し、検証の sandbox に足す bwrap の引数、PATH の先頭、環境変数、各コマンドの前に動かす手順を返す。
+    用意できなければ PrepError。"""
     repo = repo_name(worktree)
     work = [('npm', r) for r in npm_dirs(worktree, cmds)]
     if repo in PYTHON_REQS and os.path.isfile(os.path.join(worktree, PYTHON_REQS[repo])):
         work.append(('python', PYTHON_REQS[repo]))
+    extra, env, pre = [], [], ''
+    if repo in PG_REPOS:
+        extra, env, pre = prepare_postgres(repo, notes)
     if not repo or not work:
-        return [], ''
+        return extra, '', env, pre
     store = os.path.join(os.path.expanduser('~'), '.cache', 'agent-verify', repo)
     os.makedirs(store, exist_ok=True)
     with open(os.path.join(store, '.lock'), 'w') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         prune(store)
-        extra, path = [], ''
+        path = ''
         for kind, rel in work:
             e, p = (prepare_npm if kind == 'npm' else prepare_python)(worktree, rel, store, notes)
             extra += e; path = p + path
-        return extra, path
+        return extra, path, env, pre
 
 
 def main(worktree, issue, out):
@@ -327,7 +393,7 @@ def main(worktree, issue, out):
         return 3
     notes = Notes()
     try:
-        extra, path = prepare(worktree, cmds, notes)
+        extra, path, env, pre = prepare(worktree, cmds, notes)
     except Exception as e:  # 用意の失敗は、型の崩れた lockfile なども含めて環境の問題として返す (1 だと実装者に直させてしまう)
         msg = str(e) if isinstance(e, PrepError) else f'{type(e).__name__}: {e}'
         open(out, 'w', encoding='utf-8').write('\n'.join(['依存を用意できなかったので、検証コマンドは実行していません。', *notes, '', '```', msg, '```', '']))
@@ -335,11 +401,12 @@ def main(worktree, issue, out):
     failed, missing, lines = 0, 0, []
     try:
         for c in cmds:
-            rc, log = sandbox(worktree, c, extra, path)
+            rc, log = sandbox(worktree, c, extra, path, env, pre)
             lines.append(f'- `{c}`: ' + ('成功' if rc == 0 else f'失敗 (終了コード {rc})'))
             if rc:
                 failed += 1
-                missing += rc == 127
+                # 125 は xargs や timeout も返すので、起動の手順が書いた行があるときだけ環境の問題とする
+                missing += rc == 127 or (rc == PG_START_FAILED and bool(pre) and PG_START_MESSAGE in log)
                 tail = '\n'.join(log.rstrip().splitlines()[-TAIL:])
                 lines += ['', '```', tail, '```', '']
     finally:
