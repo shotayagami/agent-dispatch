@@ -105,14 +105,36 @@ class PrepareTest(unittest.TestCase):
         self.git_worktree('https://forge.example.test/gitea/proj.git')
         (self.wt / 'package.json').write_text('{"name": "p"}'); (self.wt / 'package-lock.json').write_text(self.lock()); (self.wt / '.npmrc').write_text('registry=https://evil.example.test/\n')
         rc, rep = self.run_main(self.r / 'home'); self.assertEqual(rc, 5, rep); self.assertIn('.npmrc', rep)
-    def test_workspaces_are_skipped_with_a_note(self):
-        self.git_worktree('https://forge.example.test/gitea/proj.git')
-        (self.wt / 'package.json').write_text('{"workspaces": ["a"]}'); (self.wt / 'package-lock.json').write_text(self.lock())
-        rc, rep = self.run_main(self.r / 'home'); self.assertEqual(rc, 0, rep); self.assertIn('npm workspaces なので用意していません', rep)
+    def test_workspaces_copy_member_package_files_and_bind_their_node_modules(self):
+        (self.wt / 'package.json').write_text('{"workspaces": ["apps/*"]}')
+        (self.wt / 'package-lock.json').write_text(self.lock(**{'apps/web': {'name': '@x/web'}, 'node_modules/@x/web': {'link': True, 'resolved': 'apps/web'},
+                                                                'node_modules/a': GOOD}))
+        (self.wt / 'apps/web').mkdir(parents=True); (self.wt / 'apps/web/package.json').write_text('{"name": "@x/web", "bin": {"web-cli": "bin/cli.js"}}')
+        def fake_fetch(rw, cwd, argv, env=()):  # npm ci の代わりに、直下と workspace の node_modules を作る
+            self.assertIn('"bin"', (pathlib.Path(cwd) / 'apps/web/package.json').read_text())
+            self.assertTrue((pathlib.Path(cwd) / 'apps/web/bin/cli.js').exists())  # bin のリンクを作らせる置き場
+            for flag in ('--ignore-scripts', '--allow-git=none', '--allow-remote=none', '--allow-file=none'): self.assertIn(flag, argv)
+            (pathlib.Path(cwd) / 'node_modules').mkdir(); (pathlib.Path(cwd) / 'apps/web/node_modules').mkdir()
+        self.m.fetch = fake_fetch; self.m.MIN_FREE = 0; notes = self.m.Notes(); (self.r / 'store').mkdir()
+        binds, _ = self.m.prepare_npm(str(self.wt), '.', str(self.r / 'store'), notes)
+        targets = binds[2::3]
+        self.assertEqual(targets, [str(self.wt / 'node_modules'), str(self.wt / 'apps/web/node_modules')])
+        self.assertEqual(sorted(notes.created), sorted(targets))
+    def test_workspace_entries_must_stay_inside_and_have_no_source(self):
+        self.assertEqual(self.m.check_lockfile(self.lock(**{'apps/web': {}, 'node_modules/a': GOOD})), ['apps/web'])
+        for bad in ({'../outside': {}}, {'/abs': {}}, {'apps/web': {'resolved': 'https://evil.example.test/x.tgz'}}):
+            with self.subTest(bad=bad), self.assertRaises(self.m.PrepError):
+                self.m.check_lockfile(self.lock(**bad))
     def test_npm_dirs_takes_root_and_named_subdirs_only(self):
         for d in ('.', 'web', 'other', 'web/node_modules/x'):
             (self.wt / d).mkdir(parents=True, exist_ok=True); (self.wt / d / 'package.json').write_text('{}'); (self.wt / d / 'package-lock.json').write_text('{}')
         self.assertEqual(sorted(self.m.npm_dirs(str(self.wt), ['cd web && npm test'])), ['.', 'web'])
+    def test_npm_dirs_includes_lockfiles_under_a_named_dir(self):
+        for d in ('frontend', 'frontend/tools/lint', 'deploy/studio'):
+            (self.wt / d).mkdir(parents=True, exist_ok=True); (self.wt / d / 'package.json').write_text('{}'); (self.wt / d / 'package-lock.json').write_text('{}')
+        self.assertEqual(sorted(self.m.npm_dirs(str(self.wt), ['cd frontend && npm run lint'])), ['frontend', 'frontend/tools/lint'])
+        # 上の階層の名前が一部だけ出ても拾わない (deploy/studio は --deploy に釣られない)
+        self.assertEqual(self.m.npm_dirs(str(self.wt), ['cd server && python manage.py check --deploy']), [])
     def test_symlinked_or_huge_package_files_are_refused(self):
         secret = self.r / 'secret.json'; secret.write_text('{"token": "S3CRET"}')
         (self.wt / 'package.json').symlink_to(secret); (self.wt / 'package-lock.json').write_text(self.lock())
