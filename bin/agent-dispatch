@@ -212,7 +212,8 @@ claude_result() {  # claude_result <timeout> <arguments...>
   claude_graph_args
   # --append-system-prompt は 2 つ目が 1 つ目を上書きするので、道具の案内は -p の本文の末尾に足す。
   if (( ${#CLAUDE_GRAPH_ARGS[@]} )); then for i in "${!args[@]}"; do [[ ${args[i]} == -p ]] && args[i+1]+=$GRAPH_NOTE; done; fi
-  timeout "$duration" claude "${args[@]}" "${CLAUDE_PLUGIN_ARGS[@]}" "${CLAUDE_GRAPH_ARGS[@]}" --output-format json >"$WORK/claude.json" 2>"$WORK/claude.stderr"
+  # --restricted はリポジトリの CLAUDE.md を読まない。作業ディレクトリを --add-dir に重ね、この環境変数で読ませる (@ の取り込みと .claude/CLAUDE.md も読まれる)。
+  CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 timeout "$duration" claude "${args[@]}" --add-dir "$PWD" "${CLAUDE_PLUGIN_ARGS[@]}" "${CLAUDE_GRAPH_ARGS[@]}" --output-format json >"$WORK/claude.json" 2>"$WORK/claude.stderr"
   AI_RC=$?
   cat "$WORK/claude.json" "$WORK/claude.stderr" >>"$LOG"
   jq -r 'select(.is_error == true or (.type == "result" and (.result // "" | test("^(Error: )?(You.?ve hit your ((weekly|daily|session|usage) )?limit|You have (hit|reached) your ((weekly|daily|session|usage) )?limit|Usage limit (reached|exceeded))"; "i")))) | .result // .subtype // empty' "$WORK/claude.json" >"$WORK/ai-errors" 2>/dev/null || :
