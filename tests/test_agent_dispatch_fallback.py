@@ -33,6 +33,7 @@ if name=='tea':
  sys.exit(2)
 if name=='claude':
  with (state/'claude_args.jsonl').open('a') as f: f.write(json.dumps(args)+'\n')
+ with (state/'claude_env').open('a') as f: f.write(os.environ.get('CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD','')+' '+os.getcwd()+'\n')
  model=args[args.index('--model')+1] if '--model' in args else ''
  review=any('.agent-diff.patch' in a for a in args)
  if scenario=='spec_fable' and model=='fable':
@@ -165,6 +166,10 @@ class DispatchTest(DispatchFixture):
   allowed=' '.join(args[i+1] for i,a in enumerate(args) if a=='--allowedTools'); self.assertIn('mcp__graphify__query_graph',allowed); self.assertNotIn('list_prs',allowed)
   self.assertIn('mcp__graphify__list_prs',args[args.index('--disallowedTools')+1])
   self.assertIn('query_graph で関係するノードを探し',args[args.index('-p')+1])
+ def test_claude_reads_the_repository_claude_md(self):
+  r=self.run_dispatch('spec_primary'); self.assertEqual(r.returncode,0,r.stderr)
+  args=self.claude_args()[0]; flag,cwd=(self.state/'claude_env').read_text().split('\n')[0].split(' ',1)
+  self.assertEqual(flag,'1'); self.assertIn('--restricted',args); self.assertEqual(args[args.index('--add-dir')+1],cwd)
  def test_claude_runs_without_graphify_when_the_build_fails(self):
   args=self.graph_args_with(False)
   self.assertNotIn('--mcp-config',args); self.assertNotIn('mcp__graphify__',args[args.index('-p')+1])
