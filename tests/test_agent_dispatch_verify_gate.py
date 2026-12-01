@@ -24,6 +24,7 @@ class GateTest(base.DispatchFixture):
         r = self.run_dispatch('gate_fix'); self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('検証: 成功 (再実装 1 回)', self.comments()); self.assertEqual(len(self.impl_calls()), 2)
         self.assertIn('前回の実装は、仕様の検証コマンド', self.impl_calls()[1][-1])
+        for call in self.impl_calls(): self.assertIn('検証を通すために検査を弱めない', call[-1])  # 直させる回にも歯止めが届く
         # 直させる前の失敗も、PR の報告とログに残る
         c = self.pr_body(); self.assertIn('検証の経緯 (2 回実行)', c); self.assertIn('### 1 回目 (終了コード 1)', c); self.assertIn('### 2 回目 (終了コード 0)', c)
         self.assertIn('### 1 回目 (終了コード 1)', ''.join(p.read_text() for p in (self.state / 'agent-dispatch').glob('*.log')))
