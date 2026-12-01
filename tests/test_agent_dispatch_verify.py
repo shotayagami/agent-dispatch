@@ -33,6 +33,12 @@ class VerifyTest(unittest.TestCase):
         home = pathlib.Path.home()
         rc, rep = self.run_helper(f'{F}verify\ntest ! -e {home}/.env\n(exec 3<>/dev/tcp/1.1.1.1/53) 2>/dev/null && exit 9 || true\n{F}\n')
         self.assertEqual(rc, 0, rep)
+    def test_sandbox_sees_the_same_cpus_and_memory_as_the_host(self):
+        # LXC では LXCFS の /proc を重ねないと、ホスト全体の CPU とメモリが見える
+        probe = 'echo $(grep -c ^processor /proc/cpuinfo) $(grep ^MemTotal /proc/meminfo)'
+        host = subprocess.run(['bash', '-c', probe], capture_output=True, text=True).stdout.strip()
+        rc, rep = self.run_helper(f'{F}verify\ntest "$({probe})" = "{host}"\n{F}\n')
+        self.assertEqual(rc, 0, rep)
     def test_timeout_is_failure(self):
         import importlib.machinery, importlib.util
         spec = importlib.util.spec_from_loader('v', importlib.machinery.SourceFileLoader('v', HELPER)); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
