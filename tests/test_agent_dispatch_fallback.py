@@ -140,17 +140,21 @@ class DispatchTest(DispatchFixture):
   posted=[x for x in self.comments().split('\n\x1e\n') if x.strip()]
   spec=next(x for x in posted if x.startswith('## 仕様')); decision=next(x for x in posted if x.startswith('## 判断待ち'))
   self.assertLess(posted.index(spec),posted.index(decision)); self.assertNotIn('判断待ち\n',spec.split('---')[0]); self.assertIn('付けないでください',spec); self.assertNotIn('実装に進めるときは',spec); self.assertIn('- 操作: 選ぶ',decision)
- def test_claude_gets_this_environments_plugins(self):
-  c=self.home/'.claude'; enabled=c/'plugins/cache/m/on/1'; disabled=c/'plugins/cache/m/off/1'; synced=c/'plugins/synced/b/sp'
-  for d in (enabled,disabled,synced,c/'skills/packaged'): (d/'.claude-plugin').mkdir(parents=True); (d/'.claude-plugin/plugin.json').write_text('{}')
-  (c/'settings.json').write_text(json.dumps({'enabledPlugins':{'on@m':True,'off@m':False}}))
-  (c/'plugins/installed_plugins.json').write_text(json.dumps({'plugins':{'on@m':[{'installPath':str(enabled)}],'off@m':[{'installPath':str(disabled)}]}}))
-  for d in (c/'skills/solo',c/'skills/synced/b/doc'): d.mkdir(parents=True); (d/'SKILL.md').write_text('---\nname: x\n---\n')
+ def plugin_dirs_with(self,ponytail_on):
+  c=self.home/'.claude'; pony=c/'plugins/cache/ponytail/ponytail/1'; other=c/'plugins/cache/m/on/1'; synced=c/'plugins/synced/b/sp'
+  for d in (pony,other,synced,c/'skills/yomiyasu',c/'skills/packaged'): (d/'.claude-plugin').mkdir(parents=True); (d/'.claude-plugin/plugin.json').write_text('{}')
+  (c/'settings.json').write_text(json.dumps({'enabledPlugins':{'ponytail@ponytail':ponytail_on,'on@m':True}}))
+  (c/'plugins/installed_plugins.json').write_text(json.dumps({'plugins':{'ponytail@ponytail':[{'installPath':str(pony)}],'on@m':[{'installPath':str(other)}]}}))
+  (c/'skills/solo').mkdir(parents=True); (c/'skills/solo/SKILL.md').write_text('---\nname: x\n---\n')
   r=self.run_dispatch('spec_primary'); self.assertEqual(r.returncode,0,r.stderr)
-  args=self.claude_args()[0]; dirs=[args[i+1] for i,a in enumerate(args) if a=='--plugin-dir']
-  self.assertIn(str(enabled),dirs); self.assertNotIn(str(disabled),dirs); self.assertIn(str(synced),dirs); self.assertIn(str(c/'skills/packaged'),dirs)
-  self.assertEqual(sorted(pathlib.Path(d).name for d in dirs if '/plugins/user-skills' in d or '/plugins/anthropic-skills' in d),['anthropic-skills','user-skills'])
-  self.assertIn('--restricted',args); self.assertIn('--strict-mcp-config',args)
+  args=self.claude_args()[0]; self.assertIn('--restricted',args); self.assertIn('--strict-mcp-config',args)
+  return sorted(args[i+1] for i,a in enumerate(args) if a=='--plugin-dir'), pony, c
+ def test_claude_gets_only_the_listed_plugins_and_skills(self):
+  dirs,pony,c=self.plugin_dirs_with(True)
+  self.assertEqual(dirs,sorted([str(pony),str(c/'skills/yomiyasu')]))
+ def test_claude_skips_a_listed_plugin_disabled_in_settings(self):
+  dirs,_,c=self.plugin_dirs_with(False)
+  self.assertEqual(dirs,[str(c/'skills/yomiyasu')])
  def test_base_branch_state_sets_start_point_and_pr_base(self):
   src=self.root/'source'; self.git('push','-q','origin','main:dev',cwd=src)
   (self.state/'agent-dispatch').mkdir(exist_ok=True); (self.state/'agent-dispatch/base-branch').write_text('gitea:other/repo main\ngitea:gitea/proj dev\n')
