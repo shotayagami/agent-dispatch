@@ -196,6 +196,15 @@ class PrepareTest(unittest.TestCase):
     def test_postgres_download_failure_without_a_kept_version_raises(self):
         self.m.MIN_FREE = 0
         with self.assertRaises(self.m.PrepError): self.fake_postgres(False)
+    def test_only_listed_packages_may_build_from_source(self):
+        (self.wt / 'req.txt').write_text('py-ubjson==0.16.1\nDjango==5.2\n')
+        calls = []; self.m.fetch = lambda rw, cwd, argv, env=(): calls.append(argv); self.m.MIN_FREE = 0
+        self.m.PYTHON_SDIST = {'app': ('py-ubjson',)}
+        for repo, want in (('app', ['--no-binary=py-ubjson']), ('other', [])):
+            with self.subTest(repo=repo):
+                calls.clear(); store = self.r / 'store' / repo; store.mkdir(parents=True)
+                self.m.prepare_python(str(self.wt), 'req.txt', str(store), self.m.Notes())
+                pip = calls[-1]; self.assertIn('--only-binary=:all:', pip); self.assertEqual([a for a in pip if a.startswith('--no-binary')], want)
     def test_prune_removes_only_stale_store_entries(self):
         s = self.r / 'store'; old, new, other = s / ('npm-' + 'a' * 64), s / ('py-' + 'b' * 64), s / 'keep'
         for d in (old, new, other): d.mkdir(parents=True); (d / '.complete').touch()

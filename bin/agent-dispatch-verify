@@ -24,6 +24,12 @@ PYPI_INDEX = 'https://pypi.org/simple'
 # AGENT_VERIFY_PYTHON_REQS に「リポジトリ名=requirements のパス」をカンマで区切って書く (例: app=server/requirements-dev.txt)。
 # wheel だけで入らない依存があるリポジトリは書かない (--only-binary で入れるため)。
 PYTHON_REQS = dict(x.split('=', 1) for x in os.environ.get('AGENT_VERIFY_PYTHON_REQS', '').split(',') if '=' in x)
+# wheel が無く、ソースからのビルドを許すパッケージ。ビルドのコードは、ネットワークだけを開けた取得用の sandbox で動く。
+# AGENT_VERIFY_PYTHON_SDIST に「リポジトリ名=パッケージ名」をカンマで区切って書く (例: app=py-ubjson)。
+PYTHON_SDIST = {}
+for _x in os.environ.get('AGENT_VERIFY_PYTHON_SDIST', '').split(','):
+    if '=' in _x:
+        PYTHON_SDIST.setdefault(_x.split('=', 1)[0], ()); PYTHON_SDIST[_x.split('=', 1)[0]] += (_x.split('=', 1)[1],)
 # PostgreSQL が要るリポジトリと、接続先を渡す環境変数。各コマンドの前に、sandbox の /tmp で使い捨ての PostgreSQL を起動する
 # AGENT_VERIFY_PG に「リポジトリ名=環境変数名」をカンマで区切って書く (例: app=DATABASE_URL)。
 PG_REPOS = dict(x.split('=', 1) for x in os.environ.get('AGENT_VERIFY_PG', '').split(',') if '=' in x)
@@ -292,7 +298,8 @@ def prepare_npm(worktree, rel, store, notes):
 def prepare_python(worktree, rel, store, notes):
     py = version(['python3', '-c', 'import sys; print(sys.version)'])
     reqs = read_requirements(worktree, rel)
-    key = hashlib.sha256(('\n'.join(reqs) + '\0' + py).encode()).hexdigest()
+    sdist = tuple(PYTHON_SDIST.get(os.path.basename(store), ()))
+    key = hashlib.sha256(('\n'.join(reqs) + '\0' + py + '\0' + ','.join(sdist)).encode()).hexdigest()
     d = os.path.join(store, 'py-' + key)
     if ready(d):
         notes.append(f'- 依存: {rel} の venv を保管から使いました。')
@@ -303,8 +310,9 @@ def prepare_python(worktree, rel, store, notes):
         cache = os.path.join(os.path.dirname(store), '.pip-cache')
         os.makedirs(cache, exist_ok=True)
         fetch([d], d, ['/usr/bin/python3', '-m', 'venv', d + '/venv'])
-        # --only-binary で sdist のビルド (任意のコード) を動かさない。--isolated で環境変数と設定ファイルを読まない
+        # --only-binary で sdist のビルド (任意のコード) を動かさない。表で許したものだけ --no-binary で除く。--isolated で環境変数と設定ファイルを読まない
         fetch([d, cache], d, [d + '/venv/bin/pip', 'install', '--isolated', '--no-input', '--disable-pip-version-check', '--only-binary=:all:',
+                               *[f'--no-binary={n}' for n in sdist],
                                '--index-url', PYPI_INDEX, '--cache-dir', cache, '-r', d + '/requirements.txt'])
         open(os.path.join(d, '.complete'), 'w').close()
         notes.append(f'- 依存: {rel} の venv を用意しました ({time.time() - start:.0f} 秒)。')
