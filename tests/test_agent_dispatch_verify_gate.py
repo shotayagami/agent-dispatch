@@ -26,6 +26,11 @@ class GateTest(base.DispatchFixture):
     def test_gives_up_after_two_retries_and_says_so(self):
         r = self.run_dispatch('gate_never'); self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('検証: 失敗 (再実装 2 回', self.comments()); self.assertEqual(len(self.impl_calls()), 3)
+    def test_dependency_failure_is_recorded_without_rerun(self):
+        h = self.home / 'bin' / 'agent-dispatch-verify'; h.unlink()
+        h.write_text('#!/bin/sh\necho "依存を用意できなかった" > "$3"\nexit 5\n'); h.chmod(0o755)
+        r = self.run_dispatch('gate_never'); self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('検証: 未実施 (依存を用意できなかった', self.comments()); self.assertEqual(len(self.impl_calls()), 1)
     def test_no_verify_block_is_reported_not_passed(self):
         r = self.run_dispatch('gate_none'); self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('検証: 未実施', self.comments()); self.assertEqual(len(self.impl_calls()), 1)
