@@ -4,13 +4,39 @@
 使い方: agent-dispatch-verify <worktree> <issue.md> <報告の出力先>
   issue.md の最後の ```verify ブロックを読み、1 行 1 コマンドを worktree で順に実行する。
   終了コード: 0 = 全件成功 / 1 = 失敗あり / 3 = verify ブロックなし (検証しなかった) /
-  4 = 失敗がすべて「コマンドが無い」(終了コード 127) で、実装ではなく sandbox の環境の問題
+  4 = 失敗がすべて「コマンドが無い」(終了コード 127) で、実装ではなく sandbox の環境の問題 /
+  5 = 依存を用意できなかった (検証コマンドは実行していない)
 コマンドは AI が書いた仕様の文面なので、資格情報のある HOME もネットワークも見せない。
+依存 (npm の package-lock.json、Python の requirements) は、実行の前に別の sandbox で用意して読み取り専用で見せる。
+用意する sandbox はネットワークだけを使え、HOME も worktree も見えない。lockfile と requirements を検査してから、
+その 2 つ (と package.json) だけを写して入れる。用意した一式は ~/.cache/agent-verify/<repo>/ に内容のハッシュで保管する。
 shortcut: worktree の .git はリポジトリ外を指すので sandbox 内の git は動かない。git が要る検証は仕様に書かない。
 """
-import os, re, shutil, subprocess, sys
+import fcntl, hashlib, json, os, re, shutil, stat, subprocess, sys, time
 
 MAX_COMMANDS, TIMEOUT, TAIL = 10, 300, 40
+FETCH_TIMEOUT, FETCH_MEMORY, KEEP_DAYS, MIN_FREE = 600, '4G', 14, 5 << 30
+NPM_REGISTRY = 'https://registry.npmjs.org/'
+PYPI_INDEX = 'https://pypi.org/simple'
+# shortcut: Python は対象のリポジトリと requirements を表で決める。対象が増えたら自動で探す形にする。
+# AGENT_VERIFY_PYTHON_REQS に「リポジトリ名=requirements のパス」をカンマで区切って書く (例: app=server/requirements-dev.txt)。
+# wheel だけで入らない依存があるリポジトリは書かない (--only-binary で入れるため)。
+PYTHON_REQS = dict(x.split('=', 1) for x in os.environ.get('AGENT_VERIFY_PYTHON_REQS', '').split(',') if '=' in x)
+NPMRC_KEYS = {'legacy-peer-deps'}  # リポジトリの .npmrc で許す設定 (値は true か false)
+MAX_FILE = 50 << 20
+REQ_LINE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._ -]+\])?\s*'
+                      r'((===|==|>=|<=|~=|!=|<|>)\s*[A-Za-z0-9.*+!_-]+(\s*,\s*(===|==|>=|<=|~=|!=|<|>)\s*[A-Za-z0-9.*+!_-]+)*)?'
+                      r'(\s*;[A-Za-z0-9_.<>=!~\'" ()-]*)?$')
+
+
+class PrepError(Exception):
+    pass
+
+
+class Notes(list):
+    """報告に足す行と、bwrap が worktree に作る空のディレクトリ。"""
+    def __init__(self):
+        super().__init__(); self.created = []
 
 
 def commands(text):
@@ -21,16 +47,25 @@ def commands(text):
     return [l.strip() for l in blocks[-1].splitlines() if l.strip() and not l.lstrip().startswith('#')][:MAX_COMMANDS]
 
 
-def sandbox(worktree, cmd):
+def base_binds():
     node = shutil.which('node')
     binds = ['/usr', '/etc'] + ([os.path.dirname(os.path.dirname(os.path.realpath(node)))] if node else [])
     args = ['bwrap', '--unshare-all', '--die-with-parent', '--clearenv', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
             '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64', '--symlink', 'usr/sbin', '/sbin']
     for b in binds:
         args += ['--ro-bind-try', b, b]
-    args += ['--bind', worktree, worktree, '--chdir', worktree, '--setenv', 'HOME', '/tmp',
-             '--setenv', 'PATH', (os.path.dirname(node) + ':' if node else '') + '/usr/local/bin:/usr/bin:/bin', '--setenv', 'LANG', 'C.UTF-8',
-             'bash', '-c', cmd]
+    return args, (os.path.dirname(node) + ':' if node else '') + '/usr/local/bin:/usr/bin:/bin'
+
+
+def sandbox(worktree, cmd, extra=(), path_prefix='', env=()):
+    args, path = base_binds()
+    # 依存は worktree の bind の後に重ねる (先に重ねると worktree の bind に隠れる)
+    args += ['--bind', worktree, worktree] + list(extra)
+    args += ['--chdir', worktree, '--setenv', 'HOME', '/tmp',
+             '--setenv', 'PATH', path_prefix + path, '--setenv', 'LANG', 'C.UTF-8']
+    for k, v in env:
+        args += ['--setenv', k, v]
+    args += ['bash', '-c', cmd]
     try:
         p = subprocess.run(args, capture_output=True, text=True, errors='replace', timeout=TIMEOUT)
         return p.returncode, (p.stdout + p.stderr)
@@ -38,21 +73,282 @@ def sandbox(worktree, cmd):
         return 124, f'{TIMEOUT} 秒で打ち切りました'
 
 
+# ---- 依存の用意 ----
+
+def repo_name(worktree):
+    try:
+        url = subprocess.run(['git', '-C', worktree, 'remote', 'get-url', 'origin'], capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+    name = url.rstrip('/').rsplit('/', 1)[-1].removesuffix('.git')
+    return name if re.fullmatch(r'[A-Za-z0-9._-]+', name) and name not in ('.', '..') else ''
+
+
+def limiter():
+    # メモリの上限は MemorySwapMax=0 も付けないと効かなかった (2026-12-01 の実測)。systemd のユーザーセッションが無ければ時間だけで区切る
+    p = shutil.which('systemd-run')
+    if p and subprocess.run([p, '--user', '--scope', '--quiet', 'true'], capture_output=True).returncode == 0:
+        return [p, '--user', '--scope', '--quiet', '-p', f'MemoryMax={FETCH_MEMORY}', '-p', 'MemorySwapMax=0', '--']
+    return []
+
+
+def fetch(rw, cwd, argv, env=()):
+    """ネットワークだけを開けた sandbox で argv を動かす。HOME と worktree は見せず、書けるのは rw のディレクトリだけ。"""
+    args, path = base_binds()
+    args.insert(2, '--share-net')
+    for d in rw:
+        args += ['--bind', d, d]
+    args += ['--chdir', cwd, '--setenv', 'HOME', '/tmp', '--setenv', 'PATH', path, '--setenv', 'LANG', 'C.UTF-8']
+    for k, v in env:
+        args += ['--setenv', k, v]
+    p = subprocess.run(limiter() + ['timeout', str(FETCH_TIMEOUT)] + args + list(argv), capture_output=True, text=True, errors='replace')
+    if p.returncode:
+        raise PrepError(f'{" ".join(argv[:2])} が終了コード {p.returncode} で失敗しました:\n' + '\n'.join((p.stdout + p.stderr).rstrip().splitlines()[-TAIL:]))
+
+
+def check_lockfile(lock):
+    """registry.npmjs.org の tarball で sha512 の integrity があるものと、相対パスのリンクだけを許す。"""
+    try:
+        data = json.loads(lock)
+    except ValueError:
+        raise PrepError('package-lock.json を JSON として読めません。')
+    if not isinstance(data, dict) or not isinstance(data.get('lockfileVersion'), int) or data['lockfileVersion'] < 2 \
+            or not isinstance(data.get('packages'), dict):
+        raise PrepError('package-lock.json が lockfileVersion 2 以上の形ではありません。')
+    for key, p in data['packages'].items():
+        if not isinstance(p, dict) or not isinstance(p.get('resolved', ''), str):
+            raise PrepError(f'package-lock.json の {key} の形が正しくありません。')
+        # 同梱の項目は取得しないが、resolved があれば npm は取りに行くので、そのときは検査する
+        if key == '' or (p.get('inBundle') and 'resolved' not in p):
+            continue
+        r = p.get('resolved', '')
+        if p.get('link'):
+            if not r or r.startswith('/') or '..' in r.split('/'):
+                raise PrepError(f'package-lock.json の {key} がリポジトリの外を指すリンクです。')
+            continue
+        if not (r.startswith(NPM_REGISTRY) and r.endswith('.tgz') and str(p.get('integrity', '')).startswith('sha512-')):
+            raise PrepError(f'package-lock.json の {key} の取得元 ({r or "なし"}) は {NPM_REGISTRY} の tarball でないか、sha512 の integrity がありません。')
+
+
+def read_requirements(worktree, rel, seen=None):
+    """-r だけをたどり、「名前 演算子 版 (; 条件)」の行だけを残す。取得元やオプションを書いた行は拒否する。"""
+    seen = set() if seen is None else seen
+    root = os.path.realpath(worktree)
+    path = os.path.realpath(os.path.join(root, rel))
+    if os.path.commonpath([root, path]) != root or not os.path.isfile(path):
+        raise PrepError(f'requirements ({rel}) が worktree の中にありません。')
+    if path in seen:
+        return []
+    seen.add(path)
+    out = []
+    try:
+        text = read_file(path).decode('utf-8')
+    except UnicodeDecodeError:
+        raise PrepError(f'{os.path.relpath(path, root)} を UTF-8 として読めません。')
+    # pip と同じ splitlines で分ける (改ページなどで行を分けて pip のオプションを差し込めた)。コメントを除いた部分は印字できる ASCII に限る
+    for raw in text.splitlines():
+        line = re.sub(r'(^|\s)#.*$', '', raw).strip()
+        if not re.fullmatch(r'[\x20-\x7e\t]*', line):
+            raise PrepError(f'{os.path.relpath(path, root)} に印字できない文字を含む行があります。')
+        if not line:
+            continue
+        m = re.fullmatch(r'-r\s*(\S+)', line)
+        if m:
+            out += read_requirements(worktree, os.path.relpath(os.path.join(os.path.dirname(path), m.group(1)), root), seen)
+        elif REQ_LINE.match(line):
+            out.append(line)
+        else:
+            raise PrepError(f'{os.path.relpath(path, root)} の「{line}」は受け付けない形です (取得元やオプションを書いた行は使えません)。')
+    return out
+
+
+def read_file(path, inside=None):
+    """シンボリックリンクをたどらずに、大きさを区切って読む。inside を渡すと、その中のファイルに限る。"""
+    if inside is not None:
+        root = os.path.realpath(inside)
+        if os.path.commonpath([root, os.path.realpath(path)]) != root:
+            raise PrepError(f'{path} が worktree の外にあります。')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise PrepError(f'{os.path.basename(path)} を読めません (シンボリックリンクは使えません): {e.strerror}')
+    with os.fdopen(fd, 'rb') as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise PrepError(f'{os.path.basename(path)} が通常のファイルではありません。')
+        data = f.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        raise PrepError(f'{os.path.basename(path)} が {MAX_FILE >> 20}M を超えています。')
+    return data
+
+
+def npmrc_flags(path):
+    """リポジトリの .npmrc は、表にある設定だけを許して npm ci の引数に直す。それ以外の設定があれば拒否する。"""
+    if not os.path.lexists(path):
+        return []
+    flags = []
+    for raw in read_file(path).decode('utf-8', 'replace').splitlines():
+        line = raw.strip()
+        if not line or line[0] in '#;':
+            continue
+        k, _, v = (x.strip() for x in line.partition('='))
+        if k not in NPMRC_KEYS or v not in ('true', 'false'):
+            raise PrepError(f'.npmrc の「{line}」は受け付けない設定です (許すのは {", ".join(sorted(NPMRC_KEYS))} だけです)。')
+        flags.append(f'--{k}={v}')
+    return flags
+
+
+def version(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
+def ready(d):
+    if os.path.exists(os.path.join(d, '.complete')):
+        os.utime(os.path.join(d, '.complete'))
+        return True
+    shutil.rmtree(d, ignore_errors=True)  # 途中で止まった用意は作り直す
+    store = os.path.dirname(d)
+    if shutil.disk_usage(store).free < MIN_FREE:
+        raise PrepError(f'{store} のディスクの空きが {MIN_FREE >> 30}G 未満なので、依存を用意しません。')
+    return False
+
+
+def prune(store):
+    limit = time.time() - KEEP_DAYS * 86400
+    for name in os.listdir(store):
+        d = os.path.join(store, name)
+        if re.fullmatch(r'(npm|py)-[0-9a-f]{64}', name) and os.path.isdir(d) and not os.path.islink(d):
+            mark = os.path.join(d, '.complete')
+            # 範囲指定の requirements を解き直すため、使い続けていても作ってから KEEP_DAYS で作り直す
+            if not os.path.exists(mark) or os.path.getmtime(mark) < limit or os.path.getmtime(d) < limit:
+                shutil.rmtree(d, ignore_errors=True)
+
+
+def npm_dirs(worktree, cmds):
+    """直下の package-lock.json と、検証コマンドが名前を出したディレクトリの package-lock.json を対象にする。"""
+    found = []
+    for top, dirs, files in os.walk(worktree):
+        dirs[:] = [d for d in dirs if d not in ('node_modules', '.git') and not d.startswith('.')]
+        rel = os.path.relpath(top, worktree)
+        if rel.count(os.sep) >= 3:
+            dirs[:] = []
+        if 'package-lock.json' in files and 'package.json' in files and (rel == '.' or any(rel in c for c in cmds)):
+            found.append(rel)
+    return found
+
+
+def prepare_npm(worktree, rel, store, notes):
+    src = os.path.join(worktree, rel)
+    pkg, lock = (read_file(os.path.join(src, f), worktree) for f in ('package.json', 'package-lock.json'))
+    flags = npmrc_flags(os.path.join(src, '.npmrc'))
+    try:
+        meta = json.loads(pkg)
+    except ValueError:
+        meta = None
+    if not isinstance(meta, dict):
+        raise PrepError(f'{rel}/package.json を JSON のオブジェクトとして読めません。')
+    if 'workspaces' in meta:
+        notes.append(f'- 依存: {rel} は npm workspaces なので用意していません。')
+        return [], ''
+    check_lockfile(lock)
+    key = hashlib.sha256(b'\0'.join([pkg, lock, ' '.join(flags).encode(), version(['node', '--version']).encode()])).hexdigest()
+    d = os.path.join(store, 'npm-' + key)
+    if ready(d):
+        notes.append(f'- 依存: {rel} の node_modules を保管から使いました。')
+    else:
+        start = time.time()
+        os.makedirs(d)
+        for f, b in (('package.json', pkg), ('package-lock.json', lock)):
+            open(os.path.join(d, f), 'wb').write(b)
+        cache = os.path.join(os.path.dirname(store), '.npm-cache')
+        os.makedirs(cache, exist_ok=True)
+        fetch([d, cache], d, ['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund', '--cache', cache, '--registry', NPM_REGISTRY, *flags],
+              [('NPM_CONFIG_USERCONFIG', '/tmp/no-user-npmrc'), ('NPM_CONFIG_GLOBALCONFIG', '/tmp/no-global-npmrc')])
+        os.makedirs(os.path.join(d, 'node_modules'), exist_ok=True)  # 依存が 0 件だと npm は作らない
+        open(os.path.join(d, '.complete'), 'w').close()
+        notes.append(f'- 依存: {rel} の node_modules を用意しました ({time.time() - start:.0f} 秒)。')
+    target = os.path.normpath(os.path.join(src, 'node_modules'))
+    if os.path.islink(target) or (os.path.exists(target) and not os.path.isdir(target)):
+        raise PrepError(f'{rel}/node_modules がディレクトリではありません。')
+    if not os.path.lexists(target):
+        notes.created.append(target)  # bwrap が重ねる先に空のディレクトリを作るので、終わったら消す
+    return ['--ro-bind', os.path.join(d, 'node_modules'), target], ''
+
+
+def prepare_python(worktree, rel, store, notes):
+    py = version(['python3', '-c', 'import sys; print(sys.version)'])
+    reqs = read_requirements(worktree, rel)
+    key = hashlib.sha256(('\n'.join(reqs) + '\0' + py).encode()).hexdigest()
+    d = os.path.join(store, 'py-' + key)
+    if ready(d):
+        notes.append(f'- 依存: {rel} の venv を保管から使いました。')
+    else:
+        start = time.time()
+        os.makedirs(d)
+        open(os.path.join(d, 'requirements.txt'), 'w').write('\n'.join(reqs) + '\n')
+        cache = os.path.join(os.path.dirname(store), '.pip-cache')
+        os.makedirs(cache, exist_ok=True)
+        fetch([d], d, ['/usr/bin/python3', '-m', 'venv', d + '/venv'])
+        # --only-binary で sdist のビルド (任意のコード) を動かさない。--isolated で環境変数と設定ファイルを読まない
+        fetch([d, cache], d, [d + '/venv/bin/pip', 'install', '--isolated', '--no-input', '--disable-pip-version-check', '--only-binary=:all:',
+                               '--index-url', PYPI_INDEX, '--cache-dir', cache, '-r', d + '/requirements.txt'])
+        open(os.path.join(d, '.complete'), 'w').close()
+        notes.append(f'- 依存: {rel} の venv を用意しました ({time.time() - start:.0f} 秒)。')
+    venv = d + '/venv'
+    return ['--ro-bind', venv, venv, '--setenv', 'VIRTUAL_ENV', venv], venv + '/bin:'
+
+
+def prepare(worktree, cmds, notes):
+    """依存を用意し、検証の sandbox に足す bwrap の引数と PATH の先頭を返す。用意できなければ PrepError。"""
+    repo = repo_name(worktree)
+    work = [('npm', r) for r in npm_dirs(worktree, cmds)]
+    if repo in PYTHON_REQS and os.path.isfile(os.path.join(worktree, PYTHON_REQS[repo])):
+        work.append(('python', PYTHON_REQS[repo]))
+    if not repo or not work:
+        return [], ''
+    store = os.path.join(os.path.expanduser('~'), '.cache', 'agent-verify', repo)
+    os.makedirs(store, exist_ok=True)
+    with open(os.path.join(store, '.lock'), 'w') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        prune(store)
+        extra, path = [], ''
+        for kind, rel in work:
+            e, p = (prepare_npm if kind == 'npm' else prepare_python)(worktree, rel, store, notes)
+            extra += e; path = p + path
+        return extra, path
+
+
 def main(worktree, issue, out):
     cmds = commands(open(issue, encoding='utf-8').read())
     if not cmds:
         open(out, 'w').write('検証コマンドなし (仕様に ```verify ブロックがない)\n')
         return 3
+    notes = Notes()
+    try:
+        extra, path = prepare(worktree, cmds, notes)
+    except Exception as e:  # 用意の失敗は、型の崩れた lockfile なども含めて環境の問題として返す (1 だと実装者に直させてしまう)
+        msg = str(e) if isinstance(e, PrepError) else f'{type(e).__name__}: {e}'
+        open(out, 'w', encoding='utf-8').write('\n'.join(['依存を用意できなかったので、検証コマンドは実行していません。', *notes, '', '```', msg, '```', '']))
+        return 5
     failed, missing, lines = 0, 0, []
-    for c in cmds:
-        rc, log = sandbox(worktree, c)
-        lines.append(f'- `{c}`: ' + ('成功' if rc == 0 else f'失敗 (終了コード {rc})'))
-        if rc:
-            failed += 1
-            missing += rc == 127
-            tail = '\n'.join(log.rstrip().splitlines()[-TAIL:])
-            lines += ['', '```', tail, '```', '']
-    lines.insert(0, f'{len(cmds)} 件中 {len(cmds) - failed} 件成功。ネットワークなし・HOME なしの sandbox で実行。')
+    try:
+        for c in cmds:
+            rc, log = sandbox(worktree, c, extra, path)
+            lines.append(f'- `{c}`: ' + ('成功' if rc == 0 else f'失敗 (終了コード {rc})'))
+            if rc:
+                failed += 1
+                missing += rc == 127
+                tail = '\n'.join(log.rstrip().splitlines()[-TAIL:])
+                lines += ['', '```', tail, '```', '']
+    finally:
+        for t in notes.created:  # 空のまま残すと、worktree の整理が「無視対象のファイルあり」で止まる
+            try:
+                os.rmdir(t)
+            except OSError:
+                pass
+    lines[:0] = [f'{len(cmds)} 件中 {len(cmds) - failed} 件成功。ネットワークなし・HOME なしの sandbox で実行。'] + notes
     open(out, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
     # 127 だけなら再実装しても直らない (sandbox に python や lint の道具が無く、再実装が空回りしたことがある)
     return 4 if failed and failed == missing else (1 if failed else 0)
