@@ -193,7 +193,7 @@ GRAPH_NOTE='
 claude_graph_args() {
   local g="$WORK/graphify-out" bin py
   CLAUDE_GRAPH_ARGS=()
-  bin="$(command -v graphify)" || return 0
+  bin="$(command -v graphify)" || { echo "graphify が PATH に無いので、Claude に渡しません" >>"$LOG"; return 0; }
   # 毎回作り直す (2 回目からは差分だけで、icstv で約 12 秒)。impl の後のレビューで変更を反映するため。
   if ! GRAPHIFY_OUT="$g" timeout 3m graphify update "$PWD" >>"$LOG" 2>&1 || [[ ! -s $g/graph.json ]]; then
     echo "graphify のグラフを作れなかったので、Claude に渡しません" >>"$LOG"; return 0
