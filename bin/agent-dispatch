@@ -644,8 +644,14 @@ fi
 # 検証ゲート: 仕様の verify ブロックを sandbox で実行し、落ちたら実装者に直させる (agent-dispatch-verify)。
 # 終了条件を実装者の自己申告にしないため、実行はこの script が行う。
 # shortcut: 再試行は Codex だけ。Claude が実装したときは 1 回実行して結果を記録するだけ。必要になったら claude_result でも直させる。
-VERIFY_MAX=2; VERIFY_TRY=0; vrc=3; : > "$WORK/verify.md"
+VERIFY_MAX=2; VERIFY_TRY=0; VERIFY_RUNS=0; vrc=3; : > "$WORK/verify.md"; : > "$WORK/verify-history.md"
 # 検証コマンドが作業ツリーに新しく作ったファイル (coverage/、__pycache__ など) は消す。残すとコミットに入るか、次の着手が途中作業と見なす
+# 最後の結果と、2 回以上実行したときは全回の結果 (折りたたみ) を出す
+verify_section() {
+  cat "$WORK/verify.md"
+  (( VERIFY_RUNS > 1 )) && printf '\n<details><summary>検証の経緯 (%s 回実行)</summary>\n%s\n</details>\n' "$VERIFY_RUNS" "$(cat "$WORK/verify-history.md")"
+  return 0
+}
 untracked() { git status --porcelain=v1 -z --ignored=matching --untracked-files=normal | python3 -c 'import sys; print("\0".join(sorted(e[3:] for e in sys.stdin.read().split("\0") if e[:2] in ("??", "!!"))), end="")'; }
 verify_once() {
   local before rc
@@ -660,6 +666,9 @@ verify_once() {
 if (( PRFIX )) || [[ -n "$(git status --porcelain=v1 --untracked-files=normal)" ]]; then
   while :; do
     verify_once; vrc=$?
+    # 実行ごとの結果を残す。実装者に直させた回の失敗は、このほかには実装者へのプロンプトにしか残らなかった
+    VERIFY_RUNS=$((VERIFY_RUNS + 1))
+    { printf '\n### %s 回目 (終了コード %s)\n\n' "$VERIFY_RUNS" "$vrc"; cat "$WORK/verify.md"; } | tee -a "$LOG" >> "$WORK/verify-history.md"
     (( vrc == 1 && VERIFY_TRY < VERIFY_MAX )) && [[ $IMPLEMENTER == codex ]] || break
     VERIFY_TRY=$((VERIFY_TRY + 1)); count_use; echo "検証に失敗したので実装者に直させます ($VERIFY_TRY/$VERIFY_MAX)" >>"$LOG"
     codex_result 20m -m "$IMPL_USED" -s workspace-write -c 'approval_policy="never"' -C "$WT" -o "$WORK/codex-last.txt" "$PROMPT
@@ -683,7 +692,7 @@ elif git diff --cached --quiet; then
   mkdir -p "$LOG.files/no-change" && for f in .agent-impl-report.md .yomiyasu; do
     [[ -e $f && ! -L $f ]] && mv "$f" "$LOG.files/no-change/" 2>>"$LOG"; done
   if (( PRFIX )) && [[ -s $WORK/verify.md ]]; then  # 変更が無くても検証の結果は人に見せる
-    printf '\n## 検証 (dispatcher が sandbox で実行)\n\n' >> "$WORK/report.md"; cat "$WORK/verify.md" >> "$WORK/report.md"
+    printf '\n## 検証 (dispatcher が sandbox で実行)\n\n' >> "$WORK/report.md"; verify_section >> "$WORK/report.md"
   fi
   if grep -q '^## 判断待ち' "$WORK/report.md" 2>/dev/null; then
     fail "判断待ち: $IMPLEMENTER が実装の前に決めてほしい点を挙げました。worktree $WT を保持しています。" "$WORK/report.md"
@@ -702,7 +711,7 @@ case $vrc in
   5) VERIFY_LINE="検証: 未実施 (依存を用意できなかった。再実装はしていない)";;
   *) VERIFY_LINE="検証: 検証ヘルパーが異常終了 (rc=$vrc)。ログ $LOG を確認";;
 esac
-{ printf '\n## 検証 (dispatcher が sandbox で実行)\n- %s\n\n' "$VERIFY_LINE"; cat "$WORK/verify.md"; } >> .agent-impl-report.md
+{ printf '\n## 検証 (dispatcher が sandbox で実行)\n- %s\n\n' "$VERIFY_LINE"; verify_section; } >> .agent-impl-report.md
 
 if (( NOCHANGE )); then
   # 検証した head が今も PR の head かを確かめてから結果を書く
