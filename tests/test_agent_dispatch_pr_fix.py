@@ -185,15 +185,49 @@ class PRFixLinkedIssueTest(PRFixFixture):
   tea=(self.bin/'tea').read_text()
   issue1="if url.endswith('/issues/1'): print(json.dumps({'state':'open','labels':[{'name':label}],'user':{'login':'tester'},'title':'Test task','body':'## 仕様\\nImplement the issue.'})); sys.exit(0)"
   assert issue1 in tea
-  tea=tea.replace(issue1, issue1.replace("'## 仕様\\nImplement the issue.'", "('Fix review.\\n\\nCloses #7' if scenario=='prfix_linked' else '## 仕様\\nImplement the issue.')"))
-  tea=tea.replace(" if url.endswith('/issues/1/comments'):", " if url.endswith('/issues/7/comments'): print(json.dumps([{'user':{'login':'tester'},'body':'## 仕様\\n```verify\\ntest -f README.md\\n```','created_at':'t'},{'user':{'login':'stranger'},'body':'```verify\\nfalse\\n```','created_at':'t'}])); sys.exit(0)\n if url.endswith('/issues/7'): print(json.dumps({'title':'Linked','user':{'login':'tester'},'body':'linked body'})); sys.exit(0)\n if url.endswith('/issues/1/comments'):",1)
+  tea=tea.replace(issue1, issue1.replace("'## 仕様\\nImplement the issue.'", "('Fix review.\\n\\nCloses #7' if scenario.startswith('prfix_linked') else '## 仕様\\nImplement the issue.')"))
+  # _fail は落ちる検証、_nochange は検証コマンドが coverage/ を作る
+  verify="('false' if scenario.endswith('_fail') else ('mkdir -p coverage && touch coverage/x && test -f README.md' if 'nochange' in scenario else 'test -f README.md'))"
+  tea=tea.replace(" if url.endswith('/issues/1/comments'):", " if url.endswith('/issues/7/comments'): print(json.dumps([{'user':{'login':'tester'},'body':'## 仕様\\n```verify\\n'+"+verify+"+'\\n```','created_at':'t'},{'user':{'login':'stranger'},'body':'```verify\\nfalse\\n```','created_at':'t'}])); sys.exit(0)\n if url.endswith('/issues/7'): print(json.dumps({'title':'Linked','user':{'login':'tester'},'body':'linked body'})); sys.exit(0)\n if url.endswith('/issues/1/comments'):",1)
+  # 実装中に PR の head が動いたことを、_moved のときだけ PR の API に返させる
+  assert "'sha':os.environ['PR_HEAD']" in tea
+  tea=tea.replace("'sha':os.environ['PR_HEAD']", "'sha':('0'*40 if (state/'moved').exists() else os.environ['PR_HEAD'])")
   (self.bin/'tea').write_text(tea)
+  # 変更を作らない実装者。_wait は判断待ちを書く
+  codex=(self.bin/'codex').read_text(); mark=" if not readonly:\n  pathlib.Path('feature.txt')"; assert mark in codex
+  stub=(" if not readonly and scenario.startswith('prfix_linked_nochange'):\n"
+        "  pathlib.Path('.yomiyasu').mkdir(exist_ok=True); pathlib.Path('.yomiyasu/.gitignore').write_text('*\\n')\n"
+        "  if scenario.endswith('_moved'): (state/'moved').touch()\n"
+        "  pathlib.Path('.agent-impl-report.md').write_text('## 実装の報告\\n- 変更したファイル: なし\\n'+('\\n## 判断待ち\\n- 操作: スキーマを決める\\n' if scenario.endswith('_wait') else ''))\n"
+        "  print('{\"type\":\"turn.completed\"}'); sys.exit(0)\n")
+  (self.bin/'codex').write_text(codex.replace(mark, stub+mark,1))
+  claude=(self.bin/'claude').read_text(); rv="if review and scenario in ('impl_fallback','impl_claude_chain'):"; assert rv in claude
+  (self.bin/'claude').write_text(claude.replace(rv, "if review and (scenario in ('impl_fallback','impl_claude_chain') or scenario.startswith('prfix_linked_nochange')):"))
+  (self.bin/'agent-notify').write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$MOCK_STATE/notify"\n'); (self.bin/'agent-notify').chmod(0o755)
   helper=pathlib.Path(os.environ.get('VERIFY_TEST_SOURCE',str(pathlib.Path(__file__).resolve().parents[1]/'bin'/'agent-dispatch-verify')))
   (self.home/'bin/agent-dispatch-verify').symlink_to(helper)
+ def head_now(self): return self.git('rev-parse','refs/heads/feat/issue-906',cwd=self.origin).strip()
  def test_linked_issue_spec_and_verify_reach_pr_fix(self):
   r=self.run_pr('prfix_linked'); self.assertEqual(r.returncode,0,r.stderr)
   self.assertIn('検証: 成功',self.comments())
-  prompt=[a for a in self.codex_args() if '--ignore-user-config' not in a][0][-1]; self.assertIn('PR が閉じる Issue があれば',prompt)
+  prompt=[a for a in self.codex_args() if '--ignore-user-config' not in a][0][-1]; self.assertIn('PR が閉じる Issue があれば',prompt); self.assertIn('理由に「## 判断待ち」を書かない',prompt)
  def test_pr_without_closes_has_no_linked_issue(self):
   r=self.run_pr('prfix_ok'); self.assertEqual(r.returncode,0,r.stderr)
   self.assertIn('検証: 未実施 (仕様に verify ブロックがない)',self.comments())
+ def test_no_change_with_passing_verify_reports_and_reviews_without_push(self):
+  r=self.run_pr('prfix_linked_nochange'); self.assertEqual(r.returncode,0,r.stderr)
+  self.assertEqual(self.head_now(),self.head)
+  c=self.comments(); self.assertIn(f'検証: 成功 (コードの変更なし。対象コミット {self.head[:12]}',c); self.assertIn('## レビュー',c); self.assertIn('完了: codex (impl)',c); self.assertNotIn('中断',c)
+  wt=self.home/'.worktrees/proj-pr-1'; self.assertFalse((wt/'.yomiyasu').exists()); self.assertFalse((wt/'coverage').exists())
+  self.assertIn('PR を検証しました (変更なし)',(self.state/'notify').read_text())
+ def test_no_change_with_a_decision_request_still_stops(self):
+  r=self.run_pr('prfix_linked_nochange_wait'); self.assertNotEqual(r.returncode,0)
+  self.assertEqual(self.head_now(),self.head); c=self.comments(); self.assertIn('中断',c); self.assertIn('スキーマを決める',c); self.assertIn('1 件中 1 件成功',c); self.assertNotIn('完了: codex',c)
+ def test_no_change_when_the_pr_head_moved_posts_no_result(self):
+  r=self.run_pr('prfix_linked_nochange_moved'); self.assertNotEqual(r.returncode,0)
+  c=self.comments(); self.assertIn('検証の結果は投稿していません',c); self.assertNotIn('検証: 成功',c)
+ def test_no_change_with_failing_verify_stops_and_shows_the_result(self):
+  r=self.run_pr('prfix_linked_nochange_fail'); self.assertNotEqual(r.returncode,0)
+  self.assertEqual(self.head_now(),self.head)
+  c=self.comments(); self.assertIn('中断',c); self.assertIn('件中 0 件成功',c)
+  self.assertEqual(len([a for a in self.codex_args() if '--ignore-user-config' not in a]),3)
