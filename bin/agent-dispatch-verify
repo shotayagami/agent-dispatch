@@ -124,8 +124,13 @@ def fetch(rw, cwd, argv, env=()):
         raise PrepError(f'{" ".join(argv[:2])} が終了コード {p.returncode} で失敗しました:\n' + '\n'.join((p.stdout + p.stderr).rstrip().splitlines()[-TAIL:]))
 
 
+def safe_relpath(r):
+    return bool(r) and not r.startswith('/') and '..' not in r.split('/') and '\\' not in r
+
+
 def check_lockfile(lock):
-    """registry.npmjs.org の tarball で sha512 の integrity があるものと、相対パスのリンクだけを許す。"""
+    """registry.npmjs.org の tarball で sha512 の integrity があるものと、相対パスのリンクだけを許す。
+    workspaces の各パッケージの項目 (キーに node_modules/ を含まないもの) は、取得元を持たない相対パスだけを許し、そのパスの一覧を返す。"""
     try:
         data = json.loads(lock)
     except ValueError:
@@ -133,19 +138,26 @@ def check_lockfile(lock):
     if not isinstance(data, dict) or not isinstance(data.get('lockfileVersion'), int) or data['lockfileVersion'] < 2 \
             or not isinstance(data.get('packages'), dict):
         raise PrepError('package-lock.json が lockfileVersion 2 以上の形ではありません。')
+    workspaces = []
     for key, p in data['packages'].items():
         if not isinstance(p, dict) or not isinstance(p.get('resolved', ''), str):
             raise PrepError(f'package-lock.json の {key} の形が正しくありません。')
+        if key and 'node_modules/' not in f'/{key}':
+            if not safe_relpath(key) or 'resolved' in p:
+                raise PrepError(f'package-lock.json の workspace の項目 {key} が、リポジトリの中の相対パスではないか、取得元を持っています。')
+            workspaces.append(key)
+            continue
         # 同梱の項目は取得しないが、resolved があれば npm は取りに行くので、そのときは検査する
         if key == '' or (p.get('inBundle') and 'resolved' not in p):
             continue
         r = p.get('resolved', '')
         if p.get('link'):
-            if not r or r.startswith('/') or '..' in r.split('/'):
+            if not safe_relpath(r):
                 raise PrepError(f'package-lock.json の {key} がリポジトリの外を指すリンクです。')
             continue
         if not (r.startswith(NPM_REGISTRY) and r.endswith('.tgz') and str(p.get('integrity', '')).startswith('sha512-')):
             raise PrepError(f'package-lock.json の {key} の取得元 ({r or "なし"}) は {NPM_REGISTRY} の tarball でないか、sha512 の integrity がありません。')
+    return workspaces
 
 
 def read_requirements(worktree, rel, seen=None):
@@ -246,15 +258,16 @@ def prune(store):
 
 def npm_dirs(worktree, cmds):
     """直下の package-lock.json と、検証コマンドが名前を出したディレクトリの package-lock.json を対象にする。"""
-    found = []
+    found, nested = [], []
     for top, dirs, files in os.walk(worktree):
         dirs[:] = [d for d in dirs if d not in ('node_modules', '.git') and not d.startswith('.')]
         rel = os.path.relpath(top, worktree)
         if rel.count(os.sep) >= 3:
             dirs[:] = []
-        if 'package-lock.json' in files and 'package.json' in files and (rel == '.' or any(rel in c for c in cmds)):
-            found.append(rel)
-    return found
+        if 'package-lock.json' in files and 'package.json' in files:
+            (found if rel == '.' or any(rel in c for c in cmds) else nested).append(rel)
+    # コマンドが名前を出したディレクトリの下にある lockfile も対象にする (frontend の下の tools/lint など)
+    return found + [n for n in nested if any(n.startswith(f + os.sep) for f in found if f != '.')]
 
 
 def prepare_npm(worktree, rel, store, notes):
@@ -267,32 +280,51 @@ def prepare_npm(worktree, rel, store, notes):
         meta = None
     if not isinstance(meta, dict):
         raise PrepError(f'{rel}/package.json を JSON のオブジェクトとして読めません。')
-    if 'workspaces' in meta:
-        notes.append(f'- 依存: {rel} は npm workspaces なので用意していません。')
-        return [], ''
-    check_lockfile(lock)
-    key = hashlib.sha256(b'\0'.join([pkg, lock, ' '.join(flags).encode(), version(['node', '--version']).encode()])).hexdigest()
+    # workspaces では、lockfile に載った各パッケージの package.json も写す。node_modules の中のリンクは、重ねた先の worktree のソースを指す
+    workspaces = check_lockfile(lock)
+    if 'workspaces' not in meta:
+        workspaces = []
+    ws_pkgs = [(w, read_file(os.path.join(src, w, 'package.json'), worktree)) for w in workspaces]
+    key = hashlib.sha256(b'\0'.join([pkg, lock, ' '.join(flags).encode(), version(['node', '--version']).encode()]
+                                     + [w.encode() + b'\0' + b for w, b in ws_pkgs])).hexdigest()
     d = os.path.join(store, 'npm-' + key)
     if ready(d):
         notes.append(f'- 依存: {rel} の node_modules を保管から使いました。')
     else:
         start = time.time()
         os.makedirs(d)
-        for f, b in (('package.json', pkg), ('package-lock.json', lock)):
+        for f, b in [('package.json', pkg), ('package-lock.json', lock)] + [(os.path.join(w, 'package.json'), b) for w, b in ws_pkgs]:
+            os.makedirs(os.path.dirname(os.path.join(d, f)), exist_ok=True)
             open(os.path.join(d, f), 'wb').write(b)
+        # workspace のパッケージが持つ bin は、置き場のファイルが無いと npm がリンクを作らない。空のファイルを置く (リンクは worktree のソースを指す)
+        for w, b in ws_pkgs:
+            try:
+                bins = json.loads(b).get('bin', {})
+            except (ValueError, AttributeError):
+                bins = {}
+            for t in ([bins] if isinstance(bins, str) else list(bins.values()) if isinstance(bins, dict) else []):
+                t = os.path.normpath(str(t))
+                if safe_relpath(t) and t != '.':
+                    os.makedirs(os.path.dirname(os.path.join(d, w, t)), exist_ok=True)
+                    open(os.path.join(d, w, t), 'a').close()
         cache = os.path.join(os.path.dirname(store), '.npm-cache')
         os.makedirs(cache, exist_ok=True)
-        fetch([d, cache], d, ['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund', '--cache', cache, '--registry', NPM_REGISTRY, *flags],
+        # package.json にだけ書いた git・URL・file の依存を、npm ci が lockfile との照合の前に取りに行かないよう止める
+        fetch([d, cache], d, ['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund', '--cache', cache, '--registry', NPM_REGISTRY,
+                              '--allow-git=none', '--allow-remote=none', '--allow-file=none', *flags],
               [('NPM_CONFIG_USERCONFIG', '/tmp/no-user-npmrc'), ('NPM_CONFIG_GLOBALCONFIG', '/tmp/no-global-npmrc')])
         os.makedirs(os.path.join(d, 'node_modules'), exist_ok=True)  # 依存が 0 件だと npm は作らない
         open(os.path.join(d, '.complete'), 'w').close()
         notes.append(f'- 依存: {rel} の node_modules を用意しました ({time.time() - start:.0f} 秒)。')
-    target = os.path.normpath(os.path.join(src, 'node_modules'))
-    if os.path.islink(target) or (os.path.exists(target) and not os.path.isdir(target)):
-        raise PrepError(f'{rel}/node_modules がディレクトリではありません。')
-    if not os.path.lexists(target):
-        notes.created.append(target)  # bwrap が重ねる先に空のディレクトリを作るので、終わったら消す
-    return ['--ro-bind', os.path.join(d, 'node_modules'), target], ''
+    binds = []
+    for sub in ['.'] + [w for w, _ in ws_pkgs if os.path.isdir(os.path.join(d, w, 'node_modules'))]:
+        target = os.path.normpath(os.path.join(src, sub, 'node_modules'))
+        if os.path.islink(target) or (os.path.exists(target) and not os.path.isdir(target)):
+            raise PrepError(f'{os.path.normpath(os.path.join(rel, sub))}/node_modules がディレクトリではありません。')
+        if not os.path.lexists(target):
+            notes.created.append(target)  # bwrap が重ねる先に空のディレクトリを作るので、終わったら消す
+        binds += ['--ro-bind', os.path.normpath(os.path.join(d, sub, 'node_modules')), target]
+    return binds, ''
 
 
 def prepare_python(worktree, rel, store, notes):
