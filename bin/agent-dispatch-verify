@@ -16,6 +16,7 @@ shortcut: worktree の .git はリポジトリ外を指すので sandbox 内の 
 import fcntl, glob, hashlib, json, os, re, shlex, shutil, stat, subprocess, sys, time
 
 MAX_COMMANDS, TIMEOUT, TAIL = 10, 300, 40
+LXCFS_FILES = ('/proc/cpuinfo', '/proc/meminfo', '/proc/stat', '/proc/loadavg', '/proc/uptime', '/proc/swaps', '/proc/diskstats', '/sys/devices/system/cpu')
 FETCH_TIMEOUT, FETCH_MEMORY, KEEP_DAYS, MIN_FREE = 600, '4G', 14, 5 << 30
 NPM_REGISTRY = 'https://registry.npmjs.org/'
 PYPI_INDEX = 'https://pypi.org/simple'
@@ -61,6 +62,10 @@ def base_binds():
             '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64', '--symlink', 'usr/sbin', '/sbin']
     for b in binds:
         args += ['--ro-bind-try', b, b]
+    # LXC では LXCFS が CPU とメモリの数を cgroup の上限に合わせて見せているが、--proc の新しい /proc には効かない。
+    # 重ねないと CPU がホストの数 (16) に見え、テストの道具が上限 (10) を超えて並列に動いた (2026-12-01)
+    for f in LXCFS_FILES:
+        args += ['--ro-bind-try', f, f]
     return args, (os.path.dirname(node) + ':' if node else '') + '/usr/local/bin:/usr/bin:/bin'
 
 
