@@ -62,6 +62,10 @@ if name=='claude':
   if scenario=='review_partial': pathlib.Path('.agent-review.md').write_text('partial\n')
   if scenario=='review_zero_quota':
    print(json.dumps({'type':'result','is_error':False,'result':"You've hit your limit"})); sys.exit(0)
+  if scenario=='review_5h_zero_quota':
+   print(json.dumps({'type':'result','is_error':False,'result':"You've hit your 5-hour limit · resets 6:10pm (Asia/Tokyo)"})); sys.exit(0)
+  if scenario=='review_api_error_quota':
+   print(json.dumps({'type':'result','is_error':True,'api_error':'usage_limit_reached','api_error_type':'rate_limit_error','result':'a wording this script has never seen'})); sys.exit(1)
   if scenario=='review_weekly_quota':
    print(json.dumps({'type':'result','subtype':'success','is_error':True,'result':"You've hit your weekly limit · resets 8am (Asia/Tokyo)"})); sys.exit(1)
   print(json.dumps({'type':'result','is_error':True,'result':"You've hit your limit"})); sys.exit(1)
@@ -245,6 +249,10 @@ class DispatchTest(DispatchFixture):
   r=self.run_dispatch('review_zero_quota'); self.assertEqual(r.returncode,0,r.stderr); self.assertIn('codex readonly',self.calls()); self.assertIn('レビュー: codex',self.comments())
  def test_review_weekly_limit_falls_back(self):
   r=self.run_dispatch('review_weekly_quota'); self.assertEqual(r.returncode,0,r.stderr); self.assertIn('codex readonly',self.calls()); self.assertIn('レビュー: codex',self.comments())
+ def test_review_5_hour_limit_with_exit_zero_falls_back(self):
+  r=self.run_dispatch('review_5h_zero_quota'); self.assertEqual(r.returncode,0,r.stderr); self.assertIn('レビュー: codex',self.comments())
+ def test_review_api_error_field_falls_back_whatever_the_wording(self):
+  r=self.run_dispatch('review_api_error_quota'); self.assertEqual(r.returncode,0,r.stderr); self.assertIn('レビュー: codex',self.comments())
  def test_partial_review_is_not_retried(self):
   r=self.run_dispatch('review_partial'); self.assertNotEqual(r.returncode,0); self.assertNotIn('codex readonly',self.calls())
  def test_successful_review_does_not_fallback(self):

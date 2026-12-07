@@ -70,7 +70,7 @@ claim_open() {  # claim_open <forge> <repo> <番号>   開いた着手があれ�
     | reduce .[] as $b ("closed"; if ($b | test("(^|\n)((完了|中断)[:：]|レビュー: .*対象コミット)")) then "closed" elif ($b | test("^\\s*着手[:：]")) then "open" else . end)' <<<"$comments")" || return 2
   case $state in open) return 0;; closed) return 1;; *) return 2;; esac
 }
-# 止まったことは Issue と ntfy で 1 度だけ知らせる (10 分ごとに同じ知らせを重ねない)
+# 止まったことは Issue と ntfy で 1 度だけ知らせる (起動のたびに同じ知らせを重ねない)
 claim_wait() {  # claim_wait <forge> <repo> <番号> <ラベル> <URL>
   local mark="$STATE/claim-open/${1}_${2//\//_}_$3" body
   [[ -e $mark ]] && return 0
@@ -175,7 +175,7 @@ unavailable() {  # unavailable <終了コード> <エラー出力>
   [[ $rc == 124 || $rc == 137 || $rc == 143 ]] && return 1
   grep -Eiq 'permission (denied|rejected)|approval.{0,20}(denied|rejected)|safety.{0,20}(denied|rejected)|cyber_policy' "$errors" && return 1
   [[ $rc == 126 || $rc == 127 ]] && return 0
-  grep -Eiq "usage_limit_(reached|exceeded)|subscription_sharing_usage_unavailable|rate_limit_(error|exceeded)|authentication_error|overloaded_error|server_overloaded|credit_balance_exhausted|you('|’)ve hit your ((weekly|daily|session|usage) )?limit|you have (hit|reached) your ((weekly|daily|session|usage) )?limit|usage limit (reached|exceeded)|rate limit (reached|exceeded)|not logged in|invalid api key|credit balance.{0,30}(low|insufficient)|api error: *(401|429|529)([^0-9]|$)|(^|[^0-9])(401|429|529) (unauthorized|too many requests|overloaded)" "$errors"
+  grep -Eiq "usage_limit_(reached|exceeded)|subscription_sharing_usage_unavailable|rate_limit_(error|exceeded)|authentication_error|overloaded_error|server_overloaded|credit_balance_exhausted|you('|’)ve hit your ((weekly|daily|session|usage|[0-9]+-hour) )?limit|you have (hit|reached) your ((weekly|daily|session|usage|[0-9]+-hour) )?limit|usage limit (reached|exceeded)|rate limit (reached|exceeded)|not logged in|invalid api key|credit balance.{0,30}(low|insufficient)|api error: *(401|429|529)([^0-9]|$)|(^|[^0-9])(401|429|529) (unauthorized|too many requests|overloaded)" "$errors"
 }
 
 # Claude は --restricted でユーザー設定を読まないので、使うプラグインとスキルだけを --plugin-dir で渡す。
@@ -251,7 +251,8 @@ claude_result() {  # claude_result <timeout> <arguments...>
   CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 timeout "$duration" claude "${args[@]}" --add-dir "$PWD" "${CLAUDE_PLUGIN_ARGS[@]}" "${CLAUDE_GRAPH_ARGS[@]}" "${CLAUDE_USER_ARGS[@]}" --output-format json >"$WORK/claude.json" 2>"$WORK/claude.stderr"
   AI_RC=$?
   cat "$WORK/claude.json" "$WORK/claude.stderr" >>"$LOG"
-  jq -r 'select(.is_error == true or (.type == "result" and (.result // "" | test("^(Error: )?(You.?ve hit your ((weekly|daily|session|usage) )?limit|You have (hit|reached) your ((weekly|daily|session|usage) )?limit|Usage limit (reached|exceeded))"; "i")))) | .result // .subtype // empty' "$WORK/claude.json" >"$WORK/ai-errors" 2>/dev/null || :
+  # 上限の文言は版で変わる (5-hour limit で切り替わらなかった) ので、機械向けの api_error も渡す。
+  jq -r 'select(.is_error == true or (.type == "result" and (.result // "" | test("^(Error: )?(You.?ve hit your ((weekly|daily|session|usage|[0-9]+-hour) )?limit|You have (hit|reached) your ((weekly|daily|session|usage|[0-9]+-hour) )?limit|Usage limit (reached|exceeded))"; "i")))) | .api_error, .api_error_type, (.result // .subtype) | strings' "$WORK/claude.json" >"$WORK/ai-errors" 2>/dev/null || :
   cat "$WORK/claude.stderr" >>"$WORK/ai-errors"
   if (( AI_RC == 0 )) && jq -e '.type == "result" and .is_error == false' "$WORK/claude.json" >/dev/null 2>&1 && ! unavailable "$AI_RC" "$WORK/ai-errors"; then return 0; fi
   return 1

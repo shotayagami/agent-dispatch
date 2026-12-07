@@ -1,6 +1,6 @@
 # agent-dispatch
 
-GitHub と Gitea の Issue や PR に付けたラベルを、実行ホストで 10 分ごとに拾い、Codex または Claude に作業を渡す仕組みです。仕組みの説明は [docs/label-workflow.md](docs/label-workflow.md) にあります。
+GitHub と Gitea の Issue や PR に付けたラベルを、実行ホストで前の実行が終わった約 2 分後に拾い、Codex または Claude に作業を渡す仕組みです。仕組みの説明は [docs/label-workflow.md](docs/label-workflow.md) にあります。
 
 | ディレクトリ | 内容 | 配置先 |
 |---|---|---|

@@ -4,7 +4,7 @@
 
 ## 概要
 
-GitHub と Gitea の Issue や PR にラベルを付けると、実行ホストで 10 分ごとに動く `agent-dispatch` がそれを拾い、Codex または Claude に作業を渡す。1 回の起動で処理するのは 1 件だけで、PR のマージは人が行う。
+GitHub と Gitea の Issue や PR にラベルを付けると、実行ホストで前の実行が終わった約 2 分後に動く `agent-dispatch` がそれを拾い、Codex または Claude に作業を渡す。1 回の起動で処理するのは 1 件だけで、PR のマージは人が行う。
 
 対象は `AGENT_GH_OWNER` に設定した GitHub のオーナー配下と、Gitea の全リポジトリである。
 
@@ -13,7 +13,7 @@ GitHub と Gitea の Issue や PR にラベルを付けると、実行ホスト�
 | 要素 | 実体 |
 |---|---|
 | 実行ホスト | Proxmox 上の LXC コンテナ（README の「実行環境」） |
-| 起動 | systemd ユーザータイマー `agent-dispatch.timer`（`OnCalendar=*:0/10`）。service は oneshot で `TimeoutStartSec=65min` |
+| 起動 | systemd ユーザータイマー `agent-dispatch.timer`（`OnUnitInactiveSec=2min`）。service は oneshot で `TimeoutStartSec=65min` |
 | 本体 | `~/bin/agent-dispatch` |
 | 補助 | `agent-notify`（ntfy 通知）、`agent-impl-ai`、`agent-spec-ai`（担当の切り替え）、`agent-dispatch-handoff`（pr-fix の途中作業の引き継ぎ）、`agent-dispatch-verify`（impl の実装後の検証） |
 | 検出 | `agent-detect`。systemd ユーザータイマー `agent-detect.timer`（毎時）で動く。対象は `~/.config/agent-detect/repos`（例は `systemd/agent-detect.repos.example`） |
@@ -37,7 +37,7 @@ GitHub と Gitea の Issue や PR にラベルを付けると、実行ホスト�
 ## 使い方の流れ
 
 1. Issue に依頼の内容を書き、`agent:spec` を付ける。
-2. 次の起動（10 分以内）で拾われ、処理が終わると Issue に `## 仕様` のコメントが付いて、ntfy に通知が届く。人の判断が要る点があれば、`## 判断待ち` が別のコメントで続くので、判断をコメントで返す。
+2. 次の起動（ほかに待ちがなければ約 2 分以内）で拾われ、処理が終わると Issue に `## 仕様` のコメントが付いて、ntfy に通知が届く。人の判断が要る点があれば、`## 判断待ち` が別のコメントで続くので、判断をコメントで返す。
 3. 仕様を確認し、判断待ちがあれば決めて仕様に反映してから、`agent:impl` を付ける。PR ができ、レビューのコメントが付き、ntfy に通知が届く。
 4. 人が PR を確認してマージする。修正が必要なら PR に指摘を書いて `agent:pr-fix` を付ける。追加の push のあとにもう一度レビューさせるなら `agent:review` を付ける。
 5. マージしたら、作った worktree を `~/bin/worktree-cleanup` で片付ける。

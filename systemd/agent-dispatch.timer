@@ -1,9 +1,10 @@
 [Unit]
-Description=Run agent-dispatch every 10 minutes
+Description=Run agent-dispatch 2 minutes after the previous run ends
 
 [Timer]
-OnCalendar=*:0/10
-Persistent=true
+OnStartupSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=10s
 
 [Install]
 WantedBy=timers.target
