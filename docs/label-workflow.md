@@ -33,6 +33,7 @@ GitHub と Gitea の Issue や PR にラベルを付けると、実行ホスト�
 | `agent:impl` | Issue（仕様のコメントがあるもの） | Codex の `gpt-6-luna`。切り替えは後述 | worktree で実装し、PR を作ってレビューまで進める |
 | `agent:pr-fix` | 利用者が作った PR | `agent:impl` と同じ | 既存 PR のブランチに修正を push し、PR に報告する |
 | `agent:review` | 利用者が作った PR | 既定は Claude。使えなければ Codex | 差分のレビューを PR にコメントする |
+| `agent:review-gemini` | 利用者が作った PR のうち、人が選んだもの | Gemini（Antigravity CLI の `agy`、`gemini-4-neon-high`）。ほかの AI には切り替えない | 2 人目のレビューを PR にコメントする |
 
 ## 使い方の流れ
 
@@ -95,6 +96,17 @@ PR 専用の worktree（`~/.worktrees/<repo>-pr-<番号>`）で、PR 本文と�
 作成者が利用者の PR だけを扱う。PR の head を `refs/pull/<番号>/head` から取得し、`origin/<基準ブランチ>` との差分を `.agent-diff.patch` に書いてレビューさせる。結果は `## レビュー` から始まり、最後に `判定: 問題なし` か `判定: 要修正` が付く。
 
 Claude は `claude-opus-5-5`（利用できなければ `fable`）を `--restricted` で起動し、使えるツールを読み取りと Skill、`git status`、`git log`、`git show`、`git grep`、`git diff`、`git ls-files`、`ls` に限る。時間は 8 分まで、費用の上限は 3 USD である。Codex の場合も読み取り専用で、時間は 8 分までである。
+
+### agent:review-gemini
+
+`agent:review` と同じ PR を対象に、Gemini が 2 人目としてレビューする。`agy` には Claude の `--restricted` に当たる指定がなく、既定ではワークスペースの外の読み書きとシェルの実行が通るので、次のように囲む。
+
+- `agy` を bwrap の中で起動し、見せるのは `agy` の本体、ログインのトークン、PR の head を `git archive` で書き出したコピーだけにする。`--settings` で書き込み、シェル、URL、MCP と、HOME の読み取りを拒否する。
+- コピーからは、`agy` が指示として読むファイルとフォルダ（`AGENTS.md`、`GEMINI.md`、`.agents/` とその別名、プラグイン）とシンボリックリンクを除く。
+- 送る前に gitleaks で秘密情報を検査する。設定は固定で、PR に入った `.gitleaks.toml` や `gitleaks:allow` では外せない。候補のあるファイルは送らず、差分か本文にあればレビューをやめる。gitleaks が無ければ送らない。
+- 出力にログインのトークンや秘密情報らしい文字列があれば投稿しない。出力の ` ```verify ` の囲みは pr-fix で実行されないよう ` ```text ` に変える。
+
+利用上限に当たったら、ほかの AI に切り替えずに中断する。`gemini-4-carbon-high` で測ったときは 1 件に約 10 分かかり、5 件ほどで 5 時間の枠を使い切ったので、認証や課金のような重い変更に絞って付ける。PR の本文やコメントに「Closes #N」があれば、`agent:pr-fix` と同じくその Issue の内容も渡す。
 
 ## 担当の切り替え
 
