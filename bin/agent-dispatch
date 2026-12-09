@@ -21,7 +21,7 @@ set -u -o pipefail
 GH_OWNER="${AGENT_GH_OWNER:?AGENT_GH_OWNER に GitHub のオーナー名を設定してください}"
 GITEA_WEB="${AGENT_GITEA_WEB:?AGENT_GITEA_WEB に Gitea の URL (人に見せる側) を設定してください}"
 GITEA_GIT="${AGENT_GITEA_GIT:?AGENT_GITEA_GIT に Gitea の git / API の接続先を設定してください}"
-LABELS=(agent:spec agent:spec-gemini agent:impl agent:review agent:pr-fix agent:pr-fix-gemini agent:review-gemini)
+LABELS=(agent:spec-gemini agent:spec agent:impl agent:review agent:pr-fix-gemini agent:pr-fix agent:review-gemini)
 SPEC_MODELS=(gpt-6.1-terra gpt-6.2-sol gpt-6.2-astra)  # Claude が利用できないときに順に試す
 GEMINI_SPEC_MODELS=(gemini-4-neon-medium gemini-4-neon-high gemini-4-carbon-high gemini-4-hydrogen-high)
 IMPL_MODEL=gpt-6-luna
