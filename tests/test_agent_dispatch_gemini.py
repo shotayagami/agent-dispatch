@@ -182,4 +182,53 @@ class GeminiSpecTest(DispatchFixture):
   self.assertEqual([a[a.index('--model')+1] for a in self.claude_args()],['claude-sonnet-5-5'])
   self.assertIn('完了: claude (spec)',self.comments())
 
+PRFIX_BWRAP = r'''#!/usr/bin/python3
+import json, os, pathlib, sys
+args=sys.argv[1:]; state=pathlib.Path(os.environ['MOCK_STATE']); scenario=os.environ['MOCK_SCENARIO']
+model=args[args.index('--model')+1]
+with (state/'agy_models').open('a') as f: f.write(model+'\n')
+(state/'bwrap_args.json').write_text(json.dumps(args))
+if scenario=='prfix_gemini_timeout': sys.exit(124)
+if scenario=='prfix_gemini_quota':
+ print(json.dumps({'status':'ERROR','error':'RESOURCE_EXHAUSTED'})); sys.exit(3)
+work=pathlib.Path(args[args.index('--bind')+1])
+(work/'README.md').write_text('fixed by gemini\n')
+(work/'.agent-impl-report.md').write_text('## 実装の報告\n- 変更したファイル: README.md\n- 検証: 未実施\n- 次の担当: claude\n')
+print(json.dumps({'status':'SUCCESS','response':'fixed'}))
+'''
+
+class GeminiPrFixTest(DispatchFixture):
+ def setUp(self):
+  super().setUp()
+  src=self.root/'source'
+  self.git('push','-q','origin','HEAD:refs/heads/feat/issue-1',cwd=src)
+  old="label='agent:review' if scenario.startswith('review')"; assert MOCK.count(old)==1
+  tea=MOCK.replace(old,"label='agent:pr-fix-gemini' if scenario.startswith('prfix_gemini') else 'agent:review' if scenario.startswith('review')")
+  pr_info="if url.endswith('/pulls/1'): print('{\"user\":{\"login\":\"tester\"},\"base\":{\"ref\":\"main\"}}'); sys.exit(0)"; assert tea.count(pr_info)==1
+  tea=tea.replace(pr_info,"if url.endswith('/pulls/1'): print(json.dumps({'user':{'login':'tester'},'state':'open','head':{'ref':'feat/issue-1','sha':'"+self.head+"','repo':{'id':1}},'base':{'ref':'main','repo':{'id':1}}})); sys.exit(0)")
+  for name, body in (('tea', tea), ('bwrap', PRFIX_BWRAP), ('gitleaks', GITLEAKS)):
+   p=self.bin/name; p.write_text(body); p.chmod(0o755)
+  agy=self.home/'.local/bin/agy'; agy.parent.mkdir(parents=True); agy.write_text('#!/bin/sh\nexit 99\n'); agy.chmod(0o755)
+  self.token=self.home/'.gemini/antigravity-cli/antigravity-oauth-token'; self.token.parent.mkdir(parents=True); self.token.write_text(json.dumps({'token':{'access_token':'ya29.this-is-the-access-token-value','token_type':'Bearer'}}))
+
+ def test_pr_fix_gemini_edits_and_pushes(self):
+  r=self.run_dispatch('prfix_gemini_ok'); self.assertEqual(r.returncode,0,r.stderr)
+  a=json.loads((self.state/'bwrap_args.json').read_text())
+  self.assertIn('--bind',a); deny=json.loads(a[a.index('--settings')+1])['permissions']['deny']
+  self.assertNotIn('write_file(*)',deny); self.assertIn('command(*)',deny)
+  self.assertEqual((self.state/'agy_models').read_text().splitlines(),['gemini-4-neon-medium'])
+  self.assertIn('着手: gemini (impl)',self.comments()); self.assertIn('完了: gemini (impl)',self.comments())
+  self.assertNotIn('codex',self.calls())
+
+ def test_pr_fix_gemini_steps_up_and_falls_back_to_codex(self):
+  r=self.run_dispatch('prfix_gemini_quota'); self.assertEqual(r.returncode,0,r.stderr)
+  self.assertEqual((self.state/'agy_models').read_text().splitlines(),['gemini-4-neon-medium','gemini-4-neon-high','gemini-4-carbon-high','gemini-4-hydrogen-high'])
+  self.assertEqual([a[a.index('-m')+1] for a in self.codex_args() if '-m' in a],['gpt-6-luna'])
+  self.assertIn('完了: codex (impl)',self.comments())
+
+ def test_pr_fix_gemini_timeout_does_not_fallback(self):
+  r=self.run_dispatch('prfix_gemini_timeout'); self.assertNotEqual(r.returncode,0)
+  self.assertEqual((self.state/'agy_models').read_text().splitlines(),['gemini-4-neon-medium'])
+  self.assertNotIn('codex',self.calls())
+
 if __name__=='__main__': unittest.main()
