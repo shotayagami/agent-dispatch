@@ -8,6 +8,8 @@
 #   agent:impl … Codex (6-Luna、6.1-Terra、6.2-Sol、6.2-Astra の順) が worktree で実装する。すべて利用できなければ Claude (Sonnet 5.5、Opus 5.5、Fable の順) を使う。
 #                agent-impl-ai codex-only 中は Claude へ切り替えない。
 #                この script がコミット・push・PR 作成を行い、実装していない AI がレビューする。マージは人が行う。
+#   agent:pr-fix-gemini … agent:pr-fix の Gemini 版。agy (neon-medium → neon-high → carbon-high → hydrogen-high) で修正し、
+#                       利用できなければ Codex → Claude へ切り替える。
 #   agent:review … 利用者が作った PR を Claude (Opus 5.5、次に Fable) がレビューする。利用できなければ Codex (読み取りのみ) を使う。
 #                  state の review-by-codex ファイルがある間は、agent:impl の後のレビューも含め、最初から Codex が行う (agent-spec-ai review-codex)。
 #                  レビューも先の AI が利用できなければもう片方に切り替え、実装と同じ AI になったらその旨を注記する。
@@ -19,7 +21,7 @@ set -u -o pipefail
 GH_OWNER="${AGENT_GH_OWNER:?AGENT_GH_OWNER に GitHub のオーナー名を設定してください}"
 GITEA_WEB="${AGENT_GITEA_WEB:?AGENT_GITEA_WEB に Gitea の URL (人に見せる側) を設定してください}"
 GITEA_GIT="${AGENT_GITEA_GIT:?AGENT_GITEA_GIT に Gitea の git / API の接続先を設定してください}"
-LABELS=(agent:spec agent:spec-gemini agent:impl agent:review agent:pr-fix agent:review-gemini)
+LABELS=(agent:spec agent:spec-gemini agent:impl agent:review agent:pr-fix agent:pr-fix-gemini agent:review-gemini)
 SPEC_MODELS=(gpt-6.1-terra gpt-6.2-sol gpt-6.2-astra)  # Claude が利用できないときに順に試す
 GEMINI_SPEC_MODELS=(gemini-4-neon-medium gemini-4-neon-high gemini-4-carbon-high gemini-4-hydrogen-high)
 IMPL_MODEL=gpt-6-luna
@@ -39,7 +41,7 @@ cands() {
   local l gk gt
   for l in "${LABELS[@]}"; do
     # agent:review は PR に付くラベル。検索の種別は、gh が issues / prs、Gitea が issues / pulls
-    if [[ $l == agent:review || $l == agent:pr-fix || $l == agent:review-gemini ]]; then gk=prs gt=pulls; else gk=issues gt=issues; fi
+    if [[ $l == agent:review || $l == agent:pr-fix || $l == agent:pr-fix-gemini || $l == agent:review-gemini ]]; then gk=prs gt=pulls; else gk=issues gt=issues; fi
     gh search $gk --owner "$GH_OWNER" --label "$l" --state open --limit 20 --json repository,number,url,title,labels \
       | jq -r --arg u "$US" --arg l "$l" '.[] | select(any(.labels[]?; .name == $l)) | [$l, "github", .repository.nameWithOwner, (.number|tostring), .url, .title] | join($u)' || return 1
     # Gitea は存在しないラベル名を指定すると絞り込みを無視して全件返すので、ラベルは手元でも確かめる
@@ -54,7 +56,7 @@ echo "候補: $(printf '%s' "$CANDS" | grep -c .) 件"
 
 # 検索の索引は遅れることがあるので (GitHub)、ラベルが今も付いているかを Issue 本体で確かめ、付いている最初の 1 件を取る
 live() {  # live <forge> <repo> <番号> <ラベル>
-  if [[ $1 == github && $4 == agent:pr-fix ]]; then gh pr view "$3" --repo "$2" --json labels,state --jq ' .state + " " + ([.labels[].name] | join(" "))'
+  if [[ $1 == github && ( $4 == agent:pr-fix || $4 == agent:pr-fix-gemini ) ]]; then gh pr view "$3" --repo "$2" --json labels,state --jq ' .state + " " + ([.labels[].name] | join(" "))'
   elif [[ $1 == github ]]; then gh issue view "$3" --repo "$2" --json labels,state --jq '.state + " " + ([.labels[].name] | join(" "))'
   else tea api --login gitea-home "/repos/$2/issues/$3" | jq -er '.state + " " + ([.labels[].name] | join(" "))'; fi \
     | grep -Eiq "^open( .*)? $4( |\$)"
@@ -116,7 +118,7 @@ count_use
 IMPL_CODEX_ONLY="$STATE/impl-codex-only" # impl のみ Codex 内で上位モデルへ切り替える (agent-impl-ai codex-only)
 REVIEW_CODEX="$STATE/review-by-codex"   # このファイルがある間は、レビューを最初から Codex が行う。Claude へは切り替えない (agent-spec-ai review-codex)
 if [[ -e $REVIEW_CODEX ]]; then REVIEW_WHO=codex; else REVIEW_WHO=claude; fi
-case $LABEL in agent:spec) WHO='claude (spec)';; agent:spec-gemini) WHO='gemini (spec)';; agent:review) WHO="$REVIEW_WHO (review)";; agent:review-gemini) WHO='gemini (review)';; *) WHO="codex (impl)";; esac
+case $LABEL in agent:spec) WHO='claude (spec)';; agent:spec-gemini) WHO='gemini (spec)';; agent:review) WHO="$REVIEW_WHO (review)";; agent:review-gemini) WHO='gemini (review)';; agent:pr-fix-gemini) WHO='gemini (impl)';; *) WHO="codex (impl)";; esac
 echo "処理: $LABEL $FORGE $REPO#$NUM $TITLE"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 LOG="$STATE/$(date +%Y%m%dT%H%M%S)-${REPO//\//_}-$NUM.log"
@@ -135,7 +137,7 @@ fail() {  # fail <理由> [追記ファイル]
 }
 
 # 着手: ラベルを外してから着手コメント (ラベルが外れた時点で次の起動は拾わない)
-if [[ $FORGE == github && $LABEL == agent:pr-fix ]]; then gh api -X DELETE "repos/$REPO/issues/$NUM/labels/agent%3Apr-fix" >/dev/null
+if [[ $FORGE == github && ( $LABEL == agent:pr-fix || $LABEL == agent:pr-fix-gemini ) ]]; then gh api -X DELETE "repos/$REPO/issues/$NUM/labels/${LABEL/:/%3A}" >/dev/null
 elif [[ $FORGE == github ]]; then gh issue edit "$NUM" --repo "$REPO" --remove-label "$LABEL" >/dev/null
 else tea issues edit --login gitea-home --repo "$REPO" --remove-labels "$LABEL" "$NUM" >/dev/null; fi || { echo "ラベルを外せませんでした" >&2; exit 1; }
 # ここから先はラベルが無いので、止められたときも中断を知らせる (systemd は TimeoutStartSec で TERM を送る)
@@ -158,7 +160,7 @@ fetch_issue() {  # fetch_issue <番号> <issue|pr>
     tea api --login gitea-home "/repos/$REPO/issues/$1/comments" | jq -r --arg me "$ME" '.[] | select(.user.login == $me) | "\n---\nコメント (\(.user.login), \(.created_at)):\n\(.body)"'
   fi
 }
-if [[ $LABEL == agent:pr-fix ]]; then VIEW=pr; else VIEW=issue; fi
+if [[ $LABEL == agent:pr-fix || $LABEL == agent:pr-fix-gemini ]]; then VIEW=pr; else VIEW=issue; fi
 fetch_issue "$NUM" "$VIEW" > "$WORK/issue.md"
 # pr-fix では、PR の本文とコメント (利用者のものだけ) にある「Closes #N」の Issue を前に足す。仕様と verify の囲みはそちらにある。
 # 検証は最後の verify の囲みを使うので、PR のコメントに書いた verify があれば、そちらが優先される
@@ -416,14 +418,20 @@ run_codex_spec() {
 
 # Gemini (Antigravity CLI の agy) の隔離コピー準備と実行を共有する (agent:spec-gemini と agent:review-gemini)。
 # 戻り値: 0=成功, 1=継続不能な失敗, 2=利用不可 (未ログイン/上限/過負荷等), 3=秘密情報検出 (フォールバック不可)
-gemini_prepare_snap() {  # gemini_prepare_snap <snap_dir> [base_branch]
+gemini_prepare_snap() {  # gemini_prepare_snap <snap_dir> [base_branch|--from-wt]
   local snap=$1 base=${2:-} agy token f
   local -a leaks=(--no-banner --redact -c "$WORK/gitleaks.toml" --ignore-gitleaks-allow --gitleaks-ignore-path "$WORK/gitleaks-ignore")
   agy="$(readlink -f "$(command -v agy || echo "$HOME/.local/bin/agy")")"; token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
   [[ -x $agy && -s $token ]] || { GEMINI_ERR="agy が無いか、ログインしていません。実行ホストで agy を起動してログインしてから、ラベルを付け直してください。"; return 2; }
   command -v gitleaks >/dev/null || { GEMINI_ERR="gitleaks が無いので、秘密情報を検査できず、Gemini に送っていません"; return 1; }
   printf '[extend]\nuseDefault = true\n' > "$WORK/gitleaks.toml" && mkdir -p "$WORK/gitleaks-ignore" || { GEMINI_ERR="秘密情報の検査を用意できませんでした (ログ $LOG)"; return 1; }
-  mkdir -p "$snap" && git archive HEAD | tar -x -C "$snap" || { GEMINI_ERR="作業コピーを書き出せませんでした (ログ $LOG)"; return 1; }
+  rm -rf "$snap" && mkdir -p "$snap" || { GEMINI_ERR="作業コピーを用意できませんでした (ログ $LOG)"; return 1; }
+  if [[ $base == --from-wt ]]; then
+    (tar -C "$PWD" --exclude=.git -cf - . | tar -C "$snap" -xf -) || { GEMINI_ERR="作業コピーを書き出せませんでした (ログ $LOG)"; return 1; }
+    base=""
+  else
+    git archive HEAD | tar -x -C "$snap" || { GEMINI_ERR="作業コピーを書き出せませんでした (ログ $LOG)"; return 1; }
+  fi
   find "$snap" -depth \( -type l -o \( -type f \( -iname AGENTS.md -o -iname GEMINI.md \) \) \
     -o \( -type d \( -iname .agents -o -iname .agent -o -iname _agents -o -iname _agent -o -iname .gemini -o -iname '.antigravity*' -o -iname '.gemini-plugin' \) \) \) \
     -exec rm -rf {} + || { GEMINI_ERR="指示ファイルを除けませんでした (ログ $LOG)"; return 1; }
@@ -442,15 +450,20 @@ gemini_prepare_snap() {  # gemini_prepare_snap <snap_dir> [base_branch]
   return 0
 }
 
-gemini_run_agy() {  # gemini_run_agy <snap_dir> <model> <prompt> <output_file>
-  local snap=$1 model=$2 prompt=$3 out=$4 resolv settings
+gemini_run_agy() {  # gemini_run_agy <snap_dir> <model> <prompt> <output_file> [rw]
+  local snap=$1 model=$2 prompt=$3 out=$4 rw=${5:-} resolv settings bind_flag=--ro-bind
   local -a leaks=(--no-banner --redact -c "$WORK/gitleaks.toml" --ignore-gitleaks-allow --gitleaks-ignore-path "$WORK/gitleaks-ignore")
-  settings="$(jq -nc --arg home "$HOME" '{permissions: {deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)", "read_file(\($home))"]}}')"
+  if [[ $rw == rw ]]; then
+    bind_flag=--bind
+    settings="$(jq -nc --arg home "$HOME" '{permissions: {deny: ["command(*)", "read_url(*)", "execute_url(*)", "mcp(*)", "read_file(\($home))"]}}')"
+  else
+    settings="$(jq -nc --arg home "$HOME" '{permissions: {deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)", "read_file(\($home))"]}}')"
+  fi
   resolv="$(readlink -f /etc/resolv.conf)"
   timeout 26m bwrap --unshare-all --share-net --die-with-parent --clearenv --proc /proc --dev /dev --tmpfs /tmp \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /etc /etc --ro-bind-try "$resolv" "$resolv" \
     --tmpfs "$HOME" --ro-bind "$GEMINI_AGY" "$GEMINI_AGY" --ro-bind "$GEMINI_TOKEN" "$GEMINI_TOKEN" \
-    --setenv HOME "$HOME" --setenv PATH /usr/bin:/bin --setenv AGY_CLI_DISABLE_AUTO_UPDATE true --ro-bind "$snap" /work --chdir /work \
+    --setenv HOME "$HOME" --setenv PATH /usr/bin:/bin --setenv AGY_CLI_DISABLE_AUTO_UPDATE true "$bind_flag" "$snap" /work --chdir /work \
     "$GEMINI_AGY" -p "$prompt" --output-format json --model "$model" --print-timeout 25m --settings "$settings" </dev/null >"$WORK/agy.json" 2>"$WORK/agy.stderr"
   AI_RC=$?
   cat "$WORK/agy.json" "$WORK/agy.stderr" >>"$LOG"
@@ -677,7 +690,7 @@ PYWORKTREE
 # リポジトリごとに bare の clone を state に持ち、そこから ~/.worktrees に worktree を作る
 # (各リポジトリの本体の作業ツリーには触れない。worktree-cleanup は本物の worktree を前提にしている)
 PRFIX=0
-[[ $LABEL == agent:pr-fix ]] && PRFIX=1
+[[ $LABEL == agent:pr-fix || $LABEL == agent:pr-fix-gemini ]] && PRFIX=1
 BR="feat/issue-$NUM"
 WT="$HOME/.worktrees/${REPO##*/}-issue-$NUM"
 (( PRFIX )) && WT="$HOME/.worktrees/${REPO##*/}-pr-$NUM"
@@ -752,7 +765,7 @@ if (( PRFIX )) && [[ -n "$PR_SOURCE" ]]; then
   "$HOME/bin/agent-dispatch-handoff" verify "$PR_SOURCE" "$LOG.files/handoff" "$PRHEAD" 2>>"$LOG" || fail "引き継ぎ中に元の worktree が変更されました。"
 fi
 grep -qx '.agent-*' "$CACHE/info/exclude" 2>/dev/null || echo '.agent-*' >> "$CACHE/info/exclude"
-printf '着手: codex (impl) / ブランチ %s / worktree %s\n' "$BR" "$WT" > "$WORK/claim.md"; comment "$WORK/claim.md"
+printf '着手: %s / ブランチ %s / worktree %s\n' "$WHO" "$BR" "$WT" > "$WORK/claim.md"; comment "$WORK/claim.md"
 mv "$WORK/issue.md" "$WT/.agent-issue.md"
 cd "$WT" || exit 1
 
@@ -781,9 +794,76 @@ $PROMPT"
 $PROMPT"
   fi
 fi
-# Codex のモデルを順に試し、すべて利用不可なら Claude に切り替える (agent-impl-ai codex-only 中は切り替えない)。
-# 次へ進むのは、利用不可を確認でき、途中の変更や生成物がないときだけ。
-IMPLEMENTER=codex; rc=1
+# まず agent:pr-fix-gemini なら Gemini (下位→上位) を試し、利用不可のときだけ Codex → Claude へ切り替える。
+# Gemini は隔離コピー ($WORK/snap) にのみ書き込ませ、成功時だけ変更分を $WT へ反映する。
+IMPLEMENTER=codex; rc=1; GEMINI_PRFIX_HANDLED=0
+if [[ $LABEL == agent:pr-fix-gemini ]]; then
+  IMPLEMENTER=gemini
+  GEMINI_PROMPT="$PROMPT
+
+この実行ではシェル、ネットワーク、MCP を使えません。ファイルの読み書きだけで作業し、実行できなかった検証は報告してください。"
+  GEMINI_OK=0
+  gemini_prepare_snap "$WORK/snap" --from-wt
+  prep_rc=$?
+  if (( prep_rc == 0 )); then
+    python3 - "$WORK/snap" "$WORK/snap-before.json" <<'PY'
+import hashlib, json, pathlib, sys
+snap = pathlib.Path(sys.argv[1])
+out = {}
+for p in sorted(snap.rglob('*')):
+    if p.is_file() and not p.is_symlink():
+        rel = str(p.relative_to(snap))
+        if rel != '.agent-issue.md':
+            out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+pathlib.Path(sys.argv[2]).write_text(json.dumps(out))
+PY
+    for gm in "${GEMINI_SPEC_MODELS[@]}"; do
+      [[ $gm == "${GEMINI_SPEC_MODELS[0]}" ]] || { echo "Gemini unavailable; retrying pr-fix with Gemini $gm" >>"$LOG"; gemini_prepare_snap "$WORK/snap" --from-wt || break; }
+      gemini_run_agy "$WORK/snap" "$gm" "$GEMINI_PROMPT" "$WORK/gemini-pr-fix-response.md" rw
+      gy_rc=$?
+      if (( gy_rc == 0 )); then
+        GEMINI_OK=1; rc=0; GEMINI_PRFIX_HANDLED=1; break
+      elif (( gy_rc == 3 )); then
+        fail "$GEMINI_ERR"
+      elif (( gy_rc != 2 )); then
+        fail "$GEMINI_ERR"
+      fi
+    done
+  elif (( prep_rc != 2 )); then
+    fail "$GEMINI_ERR"
+  fi
+  if (( GEMINI_OK == 1 )); then
+    python3 - "$WORK/snap" "$WT" "$WORK/snap-before.json" <<'PY'
+import hashlib, json, pathlib, shutil, sys
+snap, wt, before_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+before = json.loads(before_path.read_text())
+after = {}
+for p in sorted(snap.rglob('*')):
+    if p.is_file() and not p.is_symlink():
+        rel = str(p.relative_to(snap))
+        if rel != '.agent-issue.md':
+            after[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+for rel in before:
+    if rel not in after:
+        dst = (wt / rel).resolve()
+        if dst.is_relative_to(wt.resolve()) and '.git' not in pathlib.PurePosixPath(rel).parts and dst.is_file():
+            dst.unlink()
+for rel, h in after.items():
+    if before.get(rel) != h:
+        dst = (wt / rel).resolve()
+        if dst.is_relative_to(wt.resolve()) and '.git' not in pathlib.PurePosixPath(rel).parts:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(snap / rel, dst)
+PY
+    if [[ ! -s "$WT/.agent-impl-report.md" && -s "$WORK/gemini-pr-fix-response.md" ]] && grep -q '^## 実装の報告' "$WORK/gemini-pr-fix-response.md"; then
+      cp "$WORK/gemini-pr-fix-response.md" "$WT/.agent-impl-report.md"
+    fi
+  else
+    echo "Gemini unavailable; switching pr-fix to Codex" >>"$LOG"
+    IMPLEMENTER=codex; WHO='codex (impl)'
+  fi
+fi
+if (( GEMINI_PRFIX_HANDLED == 0 )); then
 for IMPL_USED in "$IMPL_MODEL" "${IMPL_FALLBACK_MODELS[@]}"; do
   [[ $IMPL_USED == "$IMPL_MODEL" ]] || echo "Codex unavailable; retrying with Codex $IMPL_USED" >>"$LOG"
   if codex_result 20m -m "$IMPL_USED" -s workspace-write -c 'approval_policy="never"' -C "$WT" -o "$WORK/codex-last.txt" "$PROMPT"; then
@@ -803,6 +883,7 @@ yomiyasu で推敲するときは、最終稿を .agent-impl-report.md に直接
   if claude_models 20m clean_for_fallback "${CLAUDE_IMPL_MODELS[@]}" -- -p "$CLAUDE_PROMPT" --append-system-prompt "$(ROLE impl)" --restricted --strict-mcp-config \
     --tools "Read,Grep,Glob,Edit,Write,Skill" --allowedTools "Read Grep Glob Edit Write Skill" \
     --permission-mode dontAsk --max-budget-usd 3; then rc=0; else rc=$AI_RC; [[ $rc == 0 ]] && rc=1; fi
+fi
 fi
 
 (( rc == 0 )) || fail "$IMPLEMENTER が実装を完了できませんでした (rc=$rc)。途中の作業を保持しました。worktree $WT とログ $LOG を確かめてください。"
