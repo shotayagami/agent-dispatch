@@ -11,6 +11,7 @@ case "${1:-status}" in
   *) echo "使い方: agent-spec-ai [review-codex|review-claude|status]" >&2; exit 2 ;;
 esac
 echo "spec: claude-opus-5-5 → fable。利用不可なら codex (gpt-6.1-terra → gpt-6.2-sol → gpt-6.2-astra)。いずれも利用できなければ報告して停止"
+echo "spec-gemini: agent:spec-gemini を付けた Issue だけ gemini-4-neon-medium → gemini-4-neon-high → gemini-4-carbon-high → gemini-4-hydrogen-high。利用不可なら claude (claude-sonnet-5-5 → claude-opus-5-5 → fable) → codex (gpt-6.1-terra → gpt-6.2-sol → gpt-6.2-astra)"
 if [[ -e $D/impl-codex-only ]]; then
   echo "impl: gpt-6-luna → gpt-6.1-terra → gpt-6.2-sol → gpt-6.2-astra。Claude へは切り替えない"
 else

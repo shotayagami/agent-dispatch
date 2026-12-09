@@ -122,4 +122,64 @@ class GeminiReviewTest(DispatchFixture):
   r=self.run_dispatch('gemini_success'); self.assertNotEqual(r.returncode,0)
   self.assertIn('gitleaks が無い',self.comments()); self.assertFalse((self.state/'bwrap_args.json').exists())
 
+SPEC_BWRAP = r'''#!/usr/bin/python3
+import json, os, pathlib, sys
+args=sys.argv[1:]; state=pathlib.Path(os.environ['MOCK_STATE']); scenario=os.environ['MOCK_SCENARIO']
+model=args[args.index('--model')+1]
+with (state/'agy_models').open('a') as f: f.write(model+'\n')
+(state/'bwrap_args.json').write_text(json.dumps(args))
+if scenario=='spec_gemini_timeout': sys.exit(124)
+if scenario=='spec_gemini_stepup' and model!='gemini-4-hydrogen-high':
+ print(json.dumps({'status':'ERROR','error':'Individual quota reached.'})); sys.exit(3)
+if scenario in ('spec_gemini_all_quota','spec_gemini_to_codex'):
+ print(json.dumps({'status':'ERROR','error':'RESOURCE_EXHAUSTED'})); sys.exit(3)
+print(json.dumps({'status':'SUCCESS','response':'## 仕様\n- 決定: ok\n- 次の担当: codex'}))
+'''
+
+class GeminiSpecTest(DispatchFixture):
+ def setUp(self):
+  super().setUp()
+  old="label='agent:review' if scenario.startswith('review')"; assert MOCK.count(old)==1
+  tea=MOCK.replace(old,"label='agent:spec-gemini' if scenario.startswith('spec_gemini') else 'agent:review' if scenario.startswith('review')")
+  cl="if scenario=='spec_primary':"; assert MOCK.count(cl)==1
+  claude_mock=MOCK.replace(cl,"if scenario=='spec_gemini_to_codex': print(json.dumps({'type':'result','is_error':True,'api_error':'rate_limit_error','result':'usage_limit_reached'})); sys.exit(1)\n  if scenario in ('spec_gemini_all_quota','spec_gemini_ok'): pathlib.Path('.agent-spec-comment.md').write_text('## 仕様\\n- 決定: ok\\n'); print(json.dumps({'type':'result','is_error':False,'result':'ok'})); sys.exit(0)\n  "+cl)
+  for name, body in (('tea', tea), ('claude', claude_mock), ('bwrap', SPEC_BWRAP), ('gitleaks', GITLEAKS)):
+   p=self.bin/name; p.write_text(body); p.chmod(0o755)
+  agy=self.home/'.local/bin/agy'; agy.parent.mkdir(parents=True); agy.write_text('#!/bin/sh\nexit 99\n'); agy.chmod(0o755)
+  self.token=self.home/'.gemini/antigravity-cli/antigravity-oauth-token'; self.token.parent.mkdir(parents=True); self.token.write_text(json.dumps({'token':{'access_token':'ya29.this-is-the-access-token-value','token_type':'Bearer'}}))
+
+ def test_posts_gemini_spec_with_lowest_model_first(self):
+  r=self.run_dispatch('spec_gemini_ok'); self.assertEqual(r.returncode,0,r.stderr)
+  self.assertEqual((self.state/'agy_models').read_text().splitlines(),['gemini-4-neon-medium'])
+  c=self.comments()
+  self.assertIn('着手: gemini (spec)',c); self.assertIn('完了: gemini (spec)',c)
+  self.assertNotIn('claude',self.calls()); self.assertNotIn('codex',self.calls())
+
+ def test_gemini_spec_steps_up_models_on_quota(self):
+  r=self.run_dispatch('spec_gemini_stepup'); self.assertEqual(r.returncode,0,r.stderr)
+  self.assertEqual((self.state/'agy_models').read_text().splitlines(),['gemini-4-neon-medium','gemini-4-neon-high','gemini-4-carbon-high','gemini-4-hydrogen-high'])
+  self.assertIn('完了: gemini (spec)',self.comments())
+
+ def test_gemini_spec_falls_back_to_claude_sonnet_opus_fable(self):
+  r=self.run_dispatch('spec_gemini_all_quota'); self.assertEqual(r.returncode,0,r.stderr)
+  self.assertEqual([a[a.index('--model')+1] for a in self.claude_args()],['claude-sonnet-5-5'])
+  self.assertIn('完了: claude (spec)',self.comments())
+
+ def test_gemini_spec_falls_back_through_claude_to_codex(self):
+  r=self.run_dispatch('spec_gemini_to_codex'); self.assertEqual(r.returncode,0,r.stderr)
+  self.assertEqual([a[a.index('--model')+1] for a in self.claude_args()],['claude-sonnet-5-5','claude-opus-5-5','fable'])
+  self.assertEqual([a[a.index('-m')+1] for a in self.codex_args()],['gpt-6.1-terra'])
+  self.assertIn('完了: codex (spec)',self.comments())
+
+ def test_gemini_spec_timeout_does_not_fallback(self):
+  r=self.run_dispatch('spec_gemini_timeout'); self.assertNotEqual(r.returncode,0)
+  self.assertEqual((self.state/'agy_models').read_text().splitlines(),['gemini-4-neon-medium'])
+  self.assertNotIn('claude',self.calls()); self.assertNotIn('codex',self.calls())
+
+ def test_gemini_spec_missing_login_falls_back_to_claude(self):
+  self.token.unlink()
+  r=self.run_dispatch('spec_gemini_ok'); self.assertEqual(r.returncode,0,r.stderr)
+  self.assertEqual([a[a.index('--model')+1] for a in self.claude_args()],['claude-sonnet-5-5'])
+  self.assertIn('完了: claude (spec)',self.comments())
+
 if __name__=='__main__': unittest.main()

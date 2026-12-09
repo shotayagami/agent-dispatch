@@ -3,6 +3,8 @@
 # 決まり: ~/.claude/rules/agent-collaboration.md (着手・受け渡し)、~/.claude/rules/agent-autonomy.md (判断の範囲)
 #   agent:spec … Claude (Opus 5.5、次に Fable) が仕様を作成する (Bash なし、ファイルは作業ディレクトリ内だけ)。利用できなければ Codex (6.1-Terra、
 #                6.2-Sol、6.2-Astra の順) で再試行する。どれも利用できなければ報告して停止する。
+#   agent:spec-gemini … Gemini (agy: neon-medium → neon-high → carbon-high → hydrogen-high) が隔離コピーで仕様を作成する。
+#                       利用できなければ Claude (Sonnet 5.5 → Opus 5.5 → Fable)、さらに Codex (6.1-Terra → 6.2-Sol → 6.2-Astra) へ切り替える。
 #   agent:impl … Codex (6-Luna、6.1-Terra、6.2-Sol、6.2-Astra の順) が worktree で実装する。すべて利用できなければ Claude (Sonnet 5.5、Opus 5.5、Fable の順) を使う。
 #                agent-impl-ai codex-only 中は Claude へ切り替えない。
 #                この script がコミット・push・PR 作成を行い、実装していない AI がレビューする。マージは人が行う。
@@ -17,8 +19,9 @@ set -u -o pipefail
 GH_OWNER="${AGENT_GH_OWNER:?AGENT_GH_OWNER に GitHub のオーナー名を設定してください}"
 GITEA_WEB="${AGENT_GITEA_WEB:?AGENT_GITEA_WEB に Gitea の URL (人に見せる側) を設定してください}"
 GITEA_GIT="${AGENT_GITEA_GIT:?AGENT_GITEA_GIT に Gitea の git / API の接続先を設定してください}"
-LABELS=(agent:spec agent:impl agent:review agent:pr-fix agent:review-gemini)
+LABELS=(agent:spec agent:spec-gemini agent:impl agent:review agent:pr-fix agent:review-gemini)
 SPEC_MODELS=(gpt-6.1-terra gpt-6.2-sol gpt-6.2-astra)  # Claude が利用できないときに順に試す
+GEMINI_SPEC_MODELS=(gemini-4-neon-medium gemini-4-neon-high gemini-4-carbon-high gemini-4-hydrogen-high)
 IMPL_MODEL=gpt-6-luna
 IMPL_FALLBACK_MODELS=(gpt-6.1-terra gpt-6.2-sol gpt-6.2-astra)  # agent-impl-ai codex-only 中に順に試す
 CODEX_BIN="${AGENT_CODEX_BIN:-$(command -v codex || find "$HOME/.vscode-server/extensions" -type f -path '*/bin/linux-x86_64/codex' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)}"
@@ -113,7 +116,7 @@ count_use
 IMPL_CODEX_ONLY="$STATE/impl-codex-only" # impl のみ Codex 内で上位モデルへ切り替える (agent-impl-ai codex-only)
 REVIEW_CODEX="$STATE/review-by-codex"   # このファイルがある間は、レビューを最初から Codex が行う。Claude へは切り替えない (agent-spec-ai review-codex)
 if [[ -e $REVIEW_CODEX ]]; then REVIEW_WHO=codex; else REVIEW_WHO=claude; fi
-case $LABEL in agent:spec) WHO='claude (spec)';; agent:review) WHO="$REVIEW_WHO (review)";; agent:review-gemini) WHO='gemini (review)';; *) WHO="codex (impl)";; esac
+case $LABEL in agent:spec) WHO='claude (spec)';; agent:spec-gemini) WHO='gemini (spec)';; agent:review) WHO="$REVIEW_WHO (review)";; agent:review-gemini) WHO='gemini (review)';; *) WHO="codex (impl)";; esac
 echo "処理: $LABEL $FORGE $REPO#$NUM $TITLE"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 LOG="$STATE/$(date +%Y%m%dT%H%M%S)-${REPO//\//_}-$NUM.log"
@@ -136,7 +139,7 @@ if [[ $FORGE == github && $LABEL == agent:pr-fix ]]; then gh api -X DELETE "repo
 elif [[ $FORGE == github ]]; then gh issue edit "$NUM" --repo "$REPO" --remove-label "$LABEL" >/dev/null
 else tea issues edit --login gitea-home --repo "$REPO" --remove-labels "$LABEL" "$NUM" >/dev/null; fi || { echo "ラベルを外せませんでした" >&2; exit 1; }
 # ここから先はラベルが無いので、止められたときも中断を知らせる (systemd は TimeoutStartSec で TERM を送る)
-trap 'fail "時間切れか停止の指示で止められました。ログは実行ホストの $LOG です。"' TERM INT
+trap 'fail "時間切れか停止の指示で止められました。ログは 実行ホストの $LOG です。"' TERM INT
 
 # Issue の本文とコメントを issue.md に書き出す (エージェントには Issue を操作する道具を渡さない)
 # 渡すのは、この script の資格情報の持ち主 (=利用者) が書いたものだけ。公開リポジトリの他人のコメントを指示として読ませない
@@ -387,8 +390,100 @@ $review_bash"
   REVIEW="$(grep -o '判定: *[^ ]*' .agent-review.md | tail -1)"; REVIEWER=$reviewer
 }
 
-# ---------------------------------------------------------------- agent:spec
-if [[ $LABEL == agent:spec ]]; then
+# ---------------------------------------------------------------- agent:spec / agent:spec-gemini
+run_codex_spec() {
+  local who_label=$1 base_prompt=$2 yomi=$3
+  local codex_prompt
+  SPEC_AI=codex; WHO='codex (spec)'
+  codex_prompt="${base_prompt/結果を .agent-spec-comment.md に Write で書いてください。/結果の本文だけを日本語で最終回答として出力してください。}"
+  codex_prompt="${codex_prompt/"$yomi"/- 仕様を書き終えたら、出力する前に $HOME/.codex/skills/yomiyasu/skills/yomiyasu/SKILL.md を読み、その手順で本文を推敲する。ファイルを書けないので、検査スクリプトは run --stdin --no-record で動かす。出力は本文だけを返す指定として扱い、スキルの出力形式にある「変えたところ」や「確認の記録」などの欄は付けない。}"
+  codex_prompt+=$'\nファイルを作成・変更しないでください。\n'
+  # Claude 用 agent 定義の Opus 指定は Codex のモデル選択と矛盾するため、本文の役割だけを渡す。
+  codex_prompt+="$(ROLE spec | sed '/^# 仕様策定は Opus/d')"
+  # 次のモデルへ進むのは、利用不可を確認でき、途中出力も作業ディレクトリの変更もないときだけ。
+  for SPEC_USED in "${SPEC_MODELS[@]}"; do
+    [[ $SPEC_USED == "${SPEC_MODELS[0]}" ]] || echo "Codex unavailable; retrying specification with Codex $SPEC_USED" >>"$LOG"
+    codex_readonly 20m "$PWD/.agent-spec-comment.md" "$codex_prompt" "$SPEC_USED" && [[ -s .agent-spec-comment.md ]] && return 0
+    if [[ ! -s .agent-spec-comment.md ]]; then rm -f .agent-spec-comment.md; fi
+    if [[ -e .agent-spec-comment.md ]] || ! unavailable "$AI_RC" "$WORK/ai-errors" || ! clean_readonly_source; then
+      fail "$who_label が利用できず、Codex $SPEC_USED も仕様を書けませんでした。途中出力があるか、利用不可を確認できないため切り替えずに停止します (rc=$AI_RC)。ログは 実行ホストの $LOG です。"
+    fi
+    [[ $SPEC_USED == "${SPEC_MODELS[-1]}" ]] \
+      && fail "$who_label と Codex (${SPEC_MODELS[*]}) のいずれでも仕様を書けませんでした (rc=$AI_RC)。Issue に中断を報告しました。ログは 実行ホストの $LOG です。"
+  done
+  return 1
+}
+
+# Gemini (Antigravity CLI の agy) の隔離コピー準備と実行を共有する (agent:spec-gemini と agent:review-gemini)。
+# 戻り値: 0=成功, 1=継続不能な失敗, 2=利用不可 (未ログイン/上限/過負荷等), 3=秘密情報検出 (フォールバック不可)
+gemini_prepare_snap() {  # gemini_prepare_snap <snap_dir> [base_branch]
+  local snap=$1 base=${2:-} agy token f
+  local -a leaks=(--no-banner --redact -c "$WORK/gitleaks.toml" --ignore-gitleaks-allow --gitleaks-ignore-path "$WORK/gitleaks-ignore")
+  agy="$(readlink -f "$(command -v agy || echo "$HOME/.local/bin/agy")")"; token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+  [[ -x $agy && -s $token ]] || { GEMINI_ERR="agy が無いか、ログインしていません。実行ホストで agy を起動してログインしてから、ラベルを付け直してください。"; return 2; }
+  command -v gitleaks >/dev/null || { GEMINI_ERR="gitleaks が無いので、秘密情報を検査できず、Gemini に送っていません"; return 1; }
+  printf '[extend]\nuseDefault = true\n' > "$WORK/gitleaks.toml" && mkdir -p "$WORK/gitleaks-ignore" || { GEMINI_ERR="秘密情報の検査を用意できませんでした (ログ $LOG)"; return 1; }
+  mkdir -p "$snap" && git archive HEAD | tar -x -C "$snap" || { GEMINI_ERR="作業コピーを書き出せませんでした (ログ $LOG)"; return 1; }
+  find "$snap" -depth \( -type l -o \( -type f \( -iname AGENTS.md -o -iname GEMINI.md \) \) \
+    -o \( -type d \( -iname .agents -o -iname .agent -o -iname _agents -o -iname _agent -o -iname .gemini -o -iname '.antigravity*' -o -iname '.gemini-plugin' \) \) \) \
+    -exec rm -rf {} + || { GEMINI_ERR="指示ファイルを除けませんでした (ログ $LOG)"; return 1; }
+  cp .agent-issue.md "$snap/" || { GEMINI_ERR="Issue の内容を用意できませんでした (ログ $LOG)"; return 1; }
+  if [[ -n $base ]]; then
+    git diff "origin/$base...HEAD" > "$snap/.agent-diff.patch" || { GEMINI_ERR="差分を用意できませんでした (ログ $LOG)"; return 1; }
+    git show "origin/$base:REVIEW.md" > "$snap/.agent-review-rules.md" 2>/dev/null || rm -f "$snap/.agent-review-rules.md"
+  fi
+  # 秘密情報らしい文字列のあるファイルは送らない。差分か Issue にあれば、実行自体をやめる。
+  gitleaks dir "$snap" "${leaks[@]}" --report-format json --report-path "$WORK/leaks.json" >>"$LOG" 2>&1
+  [[ -f $WORK/leaks.json ]] || { GEMINI_ERR="秘密情報の検査に失敗したので、Gemini に送っていません (ログ $LOG)"; return 1; }
+  jq -j '.[].File + "\u0000"' "$WORK/leaks.json" > "$WORK/leaks" || { GEMINI_ERR="秘密情報の検査の結果を読めませんでした (ログ $LOG)"; return 1; }
+  if tr '\0' '\n' < "$WORK/leaks" | grep -Eq '(^|/)\.agent-'; then GEMINI_ERR="PR の差分か本文に秘密情報らしい文字列があるので、Gemini に送っていません"; return 3; fi
+  while IFS= read -r -d '' f; do [[ $f != /* ]] && f="$snap/$f"; [[ $f == "$snap"/* ]] && rm -f -- "$f" && echo "秘密情報の候補があるので Gemini に送らない: ${f#"$snap"/}" >>"$LOG"; done < "$WORK/leaks"
+  GEMINI_AGY="$agy"; GEMINI_TOKEN="$token"
+  return 0
+}
+
+gemini_run_agy() {  # gemini_run_agy <snap_dir> <model> <prompt> <output_file>
+  local snap=$1 model=$2 prompt=$3 out=$4 resolv settings
+  local -a leaks=(--no-banner --redact -c "$WORK/gitleaks.toml" --ignore-gitleaks-allow --gitleaks-ignore-path "$WORK/gitleaks-ignore")
+  settings="$(jq -nc --arg home "$HOME" '{permissions: {deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)", "read_file(\($home))"]}}')"
+  resolv="$(readlink -f /etc/resolv.conf)"
+  timeout 26m bwrap --unshare-all --share-net --die-with-parent --clearenv --proc /proc --dev /dev --tmpfs /tmp \
+    --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /etc /etc --ro-bind-try "$resolv" "$resolv" \
+    --tmpfs "$HOME" --ro-bind "$GEMINI_AGY" "$GEMINI_AGY" --ro-bind "$GEMINI_TOKEN" "$GEMINI_TOKEN" \
+    --setenv HOME "$HOME" --setenv PATH /usr/bin:/bin --setenv AGY_CLI_DISABLE_AUTO_UPDATE true --ro-bind "$snap" /work --chdir /work \
+    "$GEMINI_AGY" -p "$prompt" --output-format json --model "$model" --print-timeout 25m --settings "$settings" </dev/null >"$WORK/agy.json" 2>"$WORK/agy.stderr"
+  AI_RC=$?
+  cat "$WORK/agy.json" "$WORK/agy.stderr" >>"$LOG"
+  cat "$WORK/agy.json" "$WORK/agy.stderr" >"$WORK/ai-errors"
+  GEMINI_STATUS="$(jq -r '.status // empty' "$WORK/agy.json" 2>/dev/null)"
+  jq -r '.response // empty' "$WORK/agy.json" > "$out" 2>/dev/null
+  # 拒否された操作があっても終了コードは 0 になるので、終了コードだけでは判定しない
+  if (( AI_RC != 0 )) || [[ $GEMINI_STATUS != SUCCESS ]]; then
+    if (( AI_RC != 124 && AI_RC != 137 && AI_RC != 143 )); then
+      if grep -Eq 'RESOURCE_EXHAUSTED|Individual quota reached' "$WORK/ai-errors"; then
+        GEMINI_ERR="Gemini の利用上限に達しました。上限が戻ってから \`$LABEL\` を付け直してください (ログ $LOG)"
+        return 2
+      elif grep -Eiq 'authentication (failed|required)|not logged in' "$WORK/ai-errors"; then
+        GEMINI_ERR="agy の認証に失敗しました。実行ホストで agy にログインし直してから、ラベルを付け直してください (ログ $LOG)"
+        return 2
+      elif unavailable "$AI_RC" "$WORK/ai-errors"; then
+        GEMINI_ERR="Gemini が利用できませんでした (rc=$AI_RC、status=${GEMINI_STATUS:-なし}。ログ $LOG)"
+        return 2
+      fi
+    fi
+    GEMINI_ERR="Gemini が最後まで書けませんでした (rc=$AI_RC、status=${GEMINI_STATUS:-なし}。ログ $LOG)"
+    return 1
+  fi
+  # 投稿は利用者の名義で残るので、出力にトークンや秘密情報らしい文字列があれば投稿しない
+  jq -r '.. | strings | select(length >= 20)' "$GEMINI_TOKEN" > "$WORK/token-strings" 2>/dev/null && [[ -s $WORK/token-strings ]] \
+    || { GEMINI_ERR="ログインのトークンを読めず、出力を確かめられないので、投稿していません (ログ $LOG)"; return 3; }
+  if grep -qF -f "$WORK/token-strings" "$out" || ! gitleaks stdin "${leaks[@]}" < "$out" >>"$LOG" 2>&1; then
+    GEMINI_ERR="Gemini の出力に秘密情報らしい文字列があったので、投稿していません (ログ $LOG)"; mv "$out" "$WORK/held-output.md"; return 3
+  fi
+  return 0
+}
+
+if [[ $LABEL == agent:spec || $LABEL == agent:spec-gemini ]]; then
   printf '着手: %s / ブランチ なし (読み取りのみ) / worktree なし\n' "$WHO" > "$WORK/claim.md"; comment "$WORK/claim.md"
   [[ -s "$WORK/issue.md" ]] || fail "Issue の内容を取得できませんでした。"
   git clone -q --depth 100 "$GITURL" "$WORK/repo" 2>>"$LOG" || fail "リポジトリを clone できませんでした ($GITURL)。"
@@ -425,35 +520,69 @@ $SPEC_YOMI$SPEC_KEEP
 - 許可されていない操作が拒否されたら、言い換えて再試行せず、そのことを未決事項に書く。"
   # Claude には Bash を渡さない。--restricted がファイル操作を作業ディレクトリに閉じ込めるが、Bash には効かないため。
   CLAUDE_PROMPT="${PROMPT/"$SPEC_BASH"/- Bash は使えない。ファイルの中身は Read、検索は Grep と Glob で読む。git の履歴は見られない。}"
-  # spec.md の「Edit / Write は持っていない」は、仕様を Write で書かせるこの経路と矛盾するので除く。
-  SPEC_AI=claude
-  if claude_models 20m spec_clean "${CLAUDE_MODELS[@]}" -- -p "$CLAUDE_PROMPT" --append-system-prompt "$(ROLE spec | grep -v 'Edit / Write は持っていない')" \
-    --restricted --strict-mcp-config --tools "Read,Grep,Glob,Write,Skill" --allowedTools "Read Grep Glob Write Skill" \
-    --permission-mode dontAsk --max-budget-usd 5 && [[ -s .agent-spec-comment.md ]]; then
-    :
-  else
-    if [[ ! -s .agent-spec-comment.md ]]; then rm -f .agent-spec-comment.md; fi
-    if [[ -e .agent-spec-comment.md ]] || ! unavailable "$AI_RC" "$WORK/ai-errors" || ! clean_readonly_source; then
-      fail "Claude が仕様を書けませんでした。途中出力があるか、利用不可を確認できないため切り替えずに停止します (rc=$AI_RC)。ログは実行ホストの $LOG です。"
+  if [[ $LABEL == agent:spec-gemini ]]; then
+    SPEC_AI=gemini
+    GEMINI_OK=0
+    GEMINI_PROMPT="${PROMPT/結果を .agent-spec-comment.md に Write で書いてください。/結果の本文だけを日本語で最終回答として出力してください。}"
+    GEMINI_PROMPT="${GEMINI_PROMPT/"$SPEC_BASH"/- シェル、ネットワーク、ファイルの書き込みは使えない。ファイルの読み取りと検索だけで調べる。git の履歴は見られない。}"
+    GEMINI_PROMPT="${GEMINI_PROMPT/"$SPEC_YOMI"/- 仕様を書き終えたら、出力する前に表現・主述・装飾を自分で点検し、自然な日本語に整える。}"
+    gemini_prepare_snap "$WORK/snap"
+    prep_rc=$?
+    if (( prep_rc == 0 )); then
+      for gm in "${GEMINI_SPEC_MODELS[@]}"; do
+        [[ $gm == "${GEMINI_SPEC_MODELS[0]}" ]] || echo "Gemini unavailable; retrying specification with Gemini $gm" >>"$LOG"
+        gemini_run_agy "$WORK/snap" "$gm" "$GEMINI_PROMPT" "$PWD/.agent-spec-comment.md"
+        gy_rc=$?
+        if (( gy_rc == 0 )); then
+          if [[ -s .agent-spec-comment.md ]] && grep -q '^## 仕様' .agent-spec-comment.md; then
+            GEMINI_OK=1; break
+          fi
+          rm -f .agent-spec-comment.md
+          fail "Gemini が仕様を最後まで書けませんでした (rc=$AI_RC、status=${GEMINI_STATUS:-なし}。ログ $LOG)"
+        elif (( gy_rc == 3 )); then
+          rm -f .agent-spec-comment.md
+          fail "$GEMINI_ERR"
+        elif (( gy_rc == 2 )); then
+          rm -f .agent-spec-comment.md
+        else
+          rm -f .agent-spec-comment.md
+          fail "$GEMINI_ERR"
+        fi
+      done
+    elif (( prep_rc != 2 )); then
+      fail "$GEMINI_ERR"
     fi
-    echo "Claude unavailable; switching specification to Codex" >>"$LOG"
-    SPEC_AI=codex; WHO='codex (spec)'
-    CODEX_PROMPT="${PROMPT/結果を .agent-spec-comment.md に Write で書いてください。/結果の本文だけを日本語で最終回答として出力してください。}"
-    CODEX_PROMPT="${CODEX_PROMPT/"$SPEC_YOMI"/- 仕様を書き終えたら、出力する前に $HOME/.codex/skills/yomiyasu/skills/yomiyasu/SKILL.md を読み、その手順で本文を推敲する。ファイルを書けないので、検査スクリプトは run --stdin --no-record で動かす。出力は本文だけを返す指定として扱い、スキルの出力形式にある「変えたところ」や「確認の記録」などの欄は付けない。}"
-    CODEX_PROMPT+=$'\nファイルを作成・変更しないでください。\n'
-    # Claude 用 agent 定義の Opus 指定は Codex のモデル選択と矛盾するため、本文の役割だけを渡す。
-    CODEX_PROMPT+="$(ROLE spec | sed '/^# 仕様策定は Opus/d')"
-    # 次のモデルへ進むのは、利用不可を確認でき、途中出力も作業ディレクトリの変更もないときだけ。
-    for SPEC_USED in "${SPEC_MODELS[@]}"; do
-      [[ $SPEC_USED == "${SPEC_MODELS[0]}" ]] || echo "Codex unavailable; retrying specification with Codex $SPEC_USED" >>"$LOG"
-      codex_readonly 20m "$PWD/.agent-spec-comment.md" "$CODEX_PROMPT" "$SPEC_USED" && [[ -s .agent-spec-comment.md ]] && break
+    if (( GEMINI_OK == 0 )); then
+      echo "Gemini unavailable; switching specification to Claude" >>"$LOG"
+      SPEC_AI=claude; WHO='claude (spec)'
+      if claude_models 20m spec_clean "${CLAUDE_IMPL_MODELS[@]}" -- -p "$CLAUDE_PROMPT" --append-system-prompt "$(ROLE spec | grep -v 'Edit / Write は持っていない')" \
+        --restricted --strict-mcp-config --tools "Read,Grep,Glob,Write,Skill" --allowedTools "Read Grep Glob Write Skill" \
+        --permission-mode dontAsk --max-budget-usd 5 && [[ -s .agent-spec-comment.md ]]; then
+        :
+      else
+        if [[ ! -s .agent-spec-comment.md ]]; then rm -f .agent-spec-comment.md; fi
+        if [[ -e .agent-spec-comment.md ]] || ! unavailable "$AI_RC" "$WORK/ai-errors" || ! clean_readonly_source; then
+          fail "Gemini が利用できず、Claude も仕様を書けませんでした。途中出力があるか、利用不可を確認できないため切り替えずに停止します (rc=$AI_RC)。ログは 実行ホストの $LOG です。"
+        fi
+        echo "Claude unavailable; switching specification to Codex" >>"$LOG"
+        run_codex_spec "Gemini と Claude" "$PROMPT" "$SPEC_YOMI"
+      fi
+    fi
+  else
+    # spec.md の「Edit / Write は持っていない」は、仕様を Write で書かせるこの経路と矛盾するので除く。
+    SPEC_AI=claude
+    if claude_models 20m spec_clean "${CLAUDE_MODELS[@]}" -- -p "$CLAUDE_PROMPT" --append-system-prompt "$(ROLE spec | grep -v 'Edit / Write は持っていない')" \
+      --restricted --strict-mcp-config --tools "Read,Grep,Glob,Write,Skill" --allowedTools "Read Grep Glob Write Skill" \
+      --permission-mode dontAsk --max-budget-usd 5 && [[ -s .agent-spec-comment.md ]]; then
+      :
+    else
       if [[ ! -s .agent-spec-comment.md ]]; then rm -f .agent-spec-comment.md; fi
       if [[ -e .agent-spec-comment.md ]] || ! unavailable "$AI_RC" "$WORK/ai-errors" || ! clean_readonly_source; then
-        fail "Claude が利用できず、Codex $SPEC_USED も仕様を書けませんでした。途中出力があるか、利用不可を確認できないため切り替えずに停止します (rc=$AI_RC)。ログは実行ホストの $LOG です。"
+        fail "Claude が仕様を書けませんでした。途中出力があるか、利用不可を確認できないため切り替えずに停止します (rc=$AI_RC)。ログは 実行ホストの $LOG です。"
       fi
-      [[ $SPEC_USED == "${SPEC_MODELS[-1]}" ]] \
-        && fail "Claude と Codex (${SPEC_MODELS[*]}) のいずれでも仕様を書けませんでした (rc=$AI_RC)。Issue に中断を報告しました。ログは実行ホストの $LOG です。"
-    done
+      echo "Claude unavailable; switching specification to Codex" >>"$LOG"
+      run_codex_spec "Claude" "$PROMPT" "$SPEC_YOMI"
+    fi
   fi
   # 判断待ちは別のコメントにする。仕様の末尾の 1 行だけを見て agent:impl に進まないように、文言も分ける。
   if grep -q '^## 判断待ち' .agent-spec-comment.md; then
@@ -483,26 +612,9 @@ fi
 # 1 件に約 10 分と 20〜40 万トークンかかり、5 件ほどで 5 時間の枠を使い切った (2026-12-07、gemini-4-carbon-high での実測。12-07 に利用者の判断で neon-high に下げた)。上限でもほかの AI には切り替えない。
 GEMINI_MODEL=gemini-4-neon-high
 gemini_review() {  # gemini_review <PR 番号> <PR の基準ブランチ>
-  local head snap="$WORK/snap" agy token resolv f status denied prompt settings
-  local -a leaks=(--no-banner --redact -c "$WORK/gitleaks.toml" --ignore-gitleaks-allow --gitleaks-ignore-path "$WORK/gitleaks-ignore")
-  agy="$(readlink -f "$(command -v agy || echo "$HOME/.local/bin/agy")")"; token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
-  [[ -x $agy && -s $token ]] || { REVIEW="agy が無いか、ログインしていません。実行ホストで agy を起動してログインしてから、ラベルを付け直してください。"; return 1; }
-  command -v gitleaks >/dev/null || { REVIEW="gitleaks が無いので、秘密情報を検査できず、Gemini に送っていません"; return 1; }
-  printf '[extend]\nuseDefault = true\n' > "$WORK/gitleaks.toml" && mkdir -p "$WORK/gitleaks-ignore" || { REVIEW="秘密情報の検査を用意できませんでした (ログ $LOG)"; return 1; }
-  settings="$(jq -nc --arg home "$HOME" '{permissions: {deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)", "read_file(\($home))"]}}')"
+  local head snap="$WORK/snap" denied prompt
   head="$(git rev-parse HEAD)"
-  mkdir "$snap" && git archive HEAD | tar -x -C "$snap" || { REVIEW="PR の head を書き出せませんでした (ログ $LOG)"; return 1; }
-  find "$snap" -depth \( -type l -o \( -type f \( -iname AGENTS.md -o -iname GEMINI.md \) \) \
-    -o \( -type d \( -iname .agents -o -iname .agent -o -iname _agents -o -iname _agent -o -iname .gemini -o -iname '.antigravity*' -o -iname '.gemini-plugin' \) \) \) \
-    -exec rm -rf {} + || { REVIEW="指示ファイルを除けませんでした (ログ $LOG)"; return 1; }
-  git diff "origin/$2...HEAD" > "$snap/.agent-diff.patch" && cp .agent-issue.md "$snap/" || { REVIEW="差分を用意できませんでした (ログ $LOG)"; return 1; }
-  git show "origin/$2:REVIEW.md" > "$snap/.agent-review-rules.md" 2>/dev/null || rm -f "$snap/.agent-review-rules.md"
-  # 秘密情報らしい文字列のあるファイルは送らない。差分か Issue にあれば、レビュー自体をやめる。
-  gitleaks dir "$snap" "${leaks[@]}" --report-format json --report-path "$WORK/leaks.json" >>"$LOG" 2>&1
-  [[ -f $WORK/leaks.json ]] || { REVIEW="秘密情報の検査に失敗したので、Gemini に送っていません (ログ $LOG)"; return 1; }
-  jq -j '.[].File + "\u0000"' "$WORK/leaks.json" > "$WORK/leaks" || { REVIEW="秘密情報の検査の結果を読めませんでした (ログ $LOG)"; return 1; }
-  if tr '\0' '\n' < "$WORK/leaks" | grep -Eq '(^|/)\.agent-'; then REVIEW="PR の差分か本文に秘密情報らしい文字列があるので、Gemini に送っていません"; return 1; fi
-  while IFS= read -r -d '' f; do [[ $f != /* ]] && f="$snap/$f"; [[ $f == "$snap"/* ]] && rm -f -- "$f" && echo "秘密情報の候補があるので Gemini に送らない: ${f#"$snap"/}" >>"$LOG"; done < "$WORK/leaks"
+  gemini_prepare_snap "$snap" "$2" || { REVIEW="$GEMINI_ERR"; return 1; }
   prompt="作業ディレクトリは $REPO の PR #$1 の head を書き出したコピーです。.agent-issue.md に PR のタイトル・本文・コメントと、PR が閉じる Issue の内容があります。.agent-diff.patch に PR の差分 (基準は $2) があります。
 差分をレビューし、結果の本文だけを日本語で最終回答として出力してください。
 
@@ -512,31 +624,8 @@ gemini_review() {  # gemini_review <PR 番号> <PR の基準ブランチ>
 - 指摘は重い順に、ファイルと行、何が起きるかを具体的に書く。確かめられなかったことは推測で埋めず、その旨を書く。
 - シェル、ネットワーク、ファイルの書き込みは使えない。ファイルの読み取りと検索だけで調べる。
 - 冒頭に「## レビュー」と見出しを付け、最後に「判定: 問題なし / 要修正」のどちらかを書く。"
-  resolv="$(readlink -f /etc/resolv.conf)"
-  timeout 26m bwrap --unshare-all --share-net --die-with-parent --clearenv --proc /proc --dev /dev --tmpfs /tmp \
-    --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /etc /etc --ro-bind-try "$resolv" "$resolv" \
-    --tmpfs "$HOME" --ro-bind "$agy" "$agy" --ro-bind "$token" "$token" \
-    --setenv HOME "$HOME" --setenv PATH /usr/bin:/bin --setenv AGY_CLI_DISABLE_AUTO_UPDATE true --ro-bind "$snap" /work --chdir /work \
-    "$agy" -p "$prompt" --output-format json --model "$GEMINI_MODEL" --print-timeout 25m --settings "$settings" </dev/null >"$WORK/agy.json" 2>"$WORK/agy.stderr"
-  AI_RC=$?
-  cat "$WORK/agy.json" "$WORK/agy.stderr" >>"$LOG"
-  status="$(jq -r '.status // empty' "$WORK/agy.json" 2>/dev/null)"
-  jq -r '.response // empty' "$WORK/agy.json" > .agent-review.md 2>/dev/null
-  # 拒否された操作があっても終了コードは 0 になるので、終了コードだけでは判定しない
-  if (( AI_RC != 0 )) || [[ $status != SUCCESS ]] || ! grep -q '判定:' .agent-review.md; then
-    if grep -Eq 'RESOURCE_EXHAUSTED|Individual quota reached' "$WORK/agy.json" "$WORK/agy.stderr"; then
-      REVIEW="Gemini の利用上限に達しました。上限が戻ってから \`agent:review-gemini\` を付け直してください (ログ $LOG)"
-    elif grep -Eiq 'authentication (failed|required)|not logged in' "$WORK/agy.json" "$WORK/agy.stderr"; then
-      REVIEW="agy の認証に失敗しました。実行ホストで agy にログインし直してから、ラベルを付け直してください (ログ $LOG)"
-    else REVIEW="Gemini がレビューを最後まで書けませんでした (rc=$AI_RC、status=${status:-なし}。ログ $LOG)"; fi
-    return 1
-  fi
-  # 投稿は利用者の名義で残るので、出力にトークンや秘密情報らしい文字列があれば投稿しない
-  jq -r '.. | strings | select(length >= 20)' "$token" > "$WORK/token-strings" 2>/dev/null && [[ -s $WORK/token-strings ]] \
-    || { REVIEW="ログインのトークンを読めず、出力を確かめられないので、投稿していません (ログ $LOG)"; return 1; }
-  if grep -qF -f "$WORK/token-strings" .agent-review.md || ! gitleaks stdin "${leaks[@]}" < .agent-review.md >>"$LOG" 2>&1; then
-    REVIEW="Gemini の出力に秘密情報らしい文字列があったので、投稿していません (ログ $LOG)"; mv .agent-review.md "$WORK/held-review.md"; return 1
-  fi
+  gemini_run_agy "$snap" "$GEMINI_MODEL" "$prompt" ".agent-review.md" || { REVIEW="$GEMINI_ERR"; return 1; }
+  grep -q '判定:' .agent-review.md || { REVIEW="Gemini がレビューを最後まで書けませんでした (rc=$AI_RC、status=${GEMINI_STATUS:-なし}。ログ $LOG)"; return 1; }
   # pr-fix は PR のコメントの最後の verify の囲みを実行するので、Gemini の出力の囲みは実行されない名前にする
   sed -i 's/^\([[:space:]]*\)```verify/\1```text/' .agent-review.md
   denied="$(jq -r '[.denied_actions[]?.action] | unique | join(", ")' "$WORK/agy.json" 2>/dev/null)"
@@ -599,7 +688,7 @@ if [[ ! -d "$CACHE" ]]; then
   git -C "$CACHE" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
 fi
 git -C "$CACHE" fetch -q --prune origin 2>>"$LOG" || fail "git fetch に失敗しました。"
-# 作業の起点と PR の基準ブランチ。既定ブランチ以外を使うリポジトリ (開発を dev で行うものなど) は state の base-branch に「<forge>:<repo> <branch>」で書く。
+# 作業の起点と PR の基準ブランチ。既定ブランチ以外を使うリポジトリ (icstv は dev) は state の base-branch に「<forge>:<repo> <branch>」で書く。
 DEFAULT_BASE="$(git -C "$CACHE" ls-remote --symref origin HEAD | awk '/^ref:/{sub("refs/heads/","",$2); print $2}')"
 BASE="$(awk -v r="$FORGE:$REPO" '$1 == r {print $2; exit}' "$STATE/base-branch" 2>/dev/null)"
 if [[ -n "$BASE" ]]; then git -C "$CACHE" show-ref --verify --quiet "refs/remotes/origin/$BASE" || fail "base-branch に書いたブランチ $BASE が origin にありません。"
@@ -739,7 +828,7 @@ verify_once() {
   done
   return $rc
 }
-# pr-fix は変更が無くても検証する。レビューの指摘が「検証が通っていない」だけのとき、直すコードが無いまま止まっていた
+# pr-fix は変更が無くても検証する。レビューの指摘が「検証が通っていない」だけのとき、直すコードが無いまま止まっていた (nfc-card #158)
 if (( PRFIX )) || [[ -n "$(git status --porcelain=v1 --untracked-files=normal)" ]]; then
   while :; do
     verify_once; vrc=$?
@@ -765,7 +854,7 @@ if (( PRFIX && vrc == 0 )) && [[ -z $PR_SOURCE && -s .agent-impl-report.md ]] &&
   NOCHANGE=1
 elif git diff --cached --quiet; then
   [[ -s .agent-impl-report.md ]] && cp .agent-impl-report.md "$WORK/report.md"
-  # 変更がないので、報告と推敲の記録はログへ移す。残すと次の着手が「途中の生成物あり」で止まる
+  # 変更がないので、報告と推敲の記録はログへ移す。残すと次の着手が「途中の生成物あり」で止まる (#1123)
   mkdir -p "$LOG.files/no-change" && for f in .agent-impl-report.md .yomiyasu; do
     [[ -e $f && ! -L $f ]] && mv "$f" "$LOG.files/no-change/" 2>>"$LOG"; done
   if (( PRFIX )) && [[ -s $WORK/verify.md ]]; then  # 変更が無くても検証の結果は人に見せる
@@ -842,7 +931,7 @@ review "$PRNUM" "$BASE" ".agent-issue.md に Issue と仕様、.agent-impl-repor
 
 # 作業用ファイルはログの横へ移す (worktree に残ると、マージ後の worktree-cleanup が「無視対象のファイルあり」で保留する)
 mkdir -p "$LOG.files" && mv .agent-* "$LOG.files/" 2>>"$LOG"
-# 変更なしのときは推敲の記録もコミットされずに残るので、次の着手が「途中の生成物あり」で止まらないよう移す
+# 変更なしのときは推敲の記録もコミットされずに残るので、次の着手が「途中の生成物あり」で止まらないよう移す (#1123)
 (( NOCHANGE )) && [[ -d .yomiyasu && ! -L .yomiyasu ]] && mv .yomiyasu "$LOG.files/" 2>>"$LOG"
 printf '完了: %s (impl)。PR: %s\n%s\n%s\n' "$IMPLEMENTER" "$PRURL" "$VERIFY_LINE" "$REVIEW" > "$WORK/done.md"; comment "$WORK/done.md"
 NOTE_TITLE="PR ができました"; (( vrc == 1 )) && NOTE_TITLE="PR ができました (検証失敗)"
