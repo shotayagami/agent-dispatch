@@ -10,6 +10,8 @@
 依存 (npm の package-lock.json、Python の requirements) は、実行の前に別の sandbox で用意して読み取り専用で見せる。
 用意する sandbox はネットワークだけを使え、HOME も worktree も見えない。lockfile と requirements を検査してから、
 その 2 つ (と package.json) だけを写して入れる。用意した一式は ~/.cache/agent-verify/<repo>/ に内容のハッシュで保管する。
+Flutter (pubspec.yaml) は PATH の flutter の SDK で pub get し、pub のキャッシュと SDK の書き込み (flutter_tools の解決結果) を保管する。
+検証の sandbox では SDK を読み取り専用の層に重ね、各コマンドの前に pubspec.lock と .dart_tool を作業ツリーへ写す。
 PG_REPOS のリポジトリでは、展開した PostgreSQL を読み取り専用で見せ、各コマンドの前に sandbox の /tmp で起動する。
 shortcut: worktree の .git はリポジトリ外を指すので sandbox 内の git は動かない。git が要る検証は仕様に書かない。
 """
@@ -36,6 +38,9 @@ PG_REPOS = dict(x.split('=', 1) for x in os.environ.get('AGENT_VERIFY_PG', '').s
 PG_PACKAGES = ('postgresql-17', 'postgresql-client-17', 'libpq5')
 PG_START_FAILED = 125  # PostgreSQL を起動できなかった。実装ではなく環境の問題として数える
 PG_START_MESSAGE = 'PostgreSQL を起動できませんでした'
+PUB_HOSTED = 'https://pub.dev'
+PUB_MAX_FILE = 1 << 20  # PyYAML は検査の側で動くので、大きな YAML で dispatcher を止めないよう pub のファイルは小さく区切る (実際の lockfile は数十 K)
+PUB_DEP_KEYS = ('dependencies', 'dev_dependencies', 'dependency_overrides')
 NPMRC_KEYS = {'legacy-peer-deps'}  # リポジトリの .npmrc で許す設定 (値は true か false)
 MAX_FILE = 50 << 20
 REQ_LINE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._ -]+\])?\s*'
@@ -110,13 +115,14 @@ def limiter():
     return []
 
 
-def fetch(rw, cwd, argv, env=()):
-    """ネットワークだけを開けた sandbox で argv を動かす。HOME と worktree は見せず、書けるのは rw のディレクトリだけ。"""
+def fetch(rw, cwd, argv, env=(), extra=(), path_prefix=''):
+    """ネットワークだけを開けた sandbox で argv を動かす。HOME と worktree は見せず、書けるのは rw のディレクトリ (と extra で重ねた層) だけ。"""
     args, path = base_binds()
     args.insert(2, '--share-net')
     for d in rw:
         args += ['--bind', d, d]
-    args += ['--chdir', cwd, '--setenv', 'HOME', '/tmp', '--setenv', 'PATH', path, '--setenv', 'LANG', 'C.UTF-8']
+    args += list(extra)
+    args += ['--chdir', cwd, '--setenv', 'HOME', '/tmp', '--setenv', 'PATH', path_prefix + path, '--setenv', 'LANG', 'C.UTF-8']
     for k, v in env:
         args += ['--setenv', k, v]
     p = subprocess.run(limiter() + ['timeout', str(FETCH_TIMEOUT)] + args + list(argv), capture_output=True, text=True, errors='replace')
@@ -234,11 +240,23 @@ def version(cmd):
         return ''
 
 
+def rmtree(d):
+    """shutil.rmtree(ignore_errors=True) と同じだが、overlayfs が作業用に作る権限 000 の work/work も開けて消す。"""
+    def retry(func, path, exc):
+        if isinstance(exc, PermissionError) and os.path.isdir(path) and not os.path.islink(path):
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                return
+            shutil.rmtree(path, ignore_errors=True)
+    shutil.rmtree(d, onexc=retry)
+
+
 def ready(d):
     if os.path.exists(os.path.join(d, '.complete')):
         os.utime(os.path.join(d, '.complete'))
         return True
-    shutil.rmtree(d, ignore_errors=True)  # 途中で止まった用意は作り直す
+    rmtree(d)  # 途中で止まった用意は作り直す
     store = os.path.dirname(d)
     if shutil.disk_usage(store).free < MIN_FREE:
         raise PrepError(f'{store} のディスクの空きが {MIN_FREE >> 30}G 未満なので、依存を用意しません。')
@@ -249,22 +267,22 @@ def prune(store):
     limit = time.time() - KEEP_DAYS * 86400
     for name in os.listdir(store):
         d = os.path.join(store, name)
-        if re.fullmatch(r'(npm|py)-[0-9a-f]{64}', name) and os.path.isdir(d) and not os.path.islink(d):
+        if re.fullmatch(r'(npm|py|pub)-[0-9a-f]{64}', name) and os.path.isdir(d) and not os.path.islink(d):
             mark = os.path.join(d, '.complete')
-            # 範囲指定の requirements を解き直すため、使い続けていても作ってから KEEP_DAYS で作り直す
+            # 範囲指定の requirements と lockfile の無い pubspec を解き直すため、使い続けていても作ってから KEEP_DAYS で作り直す
             if not os.path.exists(mark) or os.path.getmtime(mark) < limit or os.path.getmtime(d) < limit:
-                shutil.rmtree(d, ignore_errors=True)
+                rmtree(d)
 
 
-def npm_dirs(worktree, cmds):
-    """直下の package-lock.json と、検証コマンドが名前を出したディレクトリの package-lock.json を対象にする。"""
+def npm_dirs(worktree, cmds, need=('package-lock.json', 'package.json')):
+    """直下の package-lock.json と、検証コマンドが名前を出したディレクトリの package-lock.json を対象にする (need を変えれば pubspec.yaml も同じ規則で探す)。"""
     found, nested = [], []
     for top, dirs, files in os.walk(worktree):
         dirs[:] = [d for d in dirs if d not in ('node_modules', '.git') and not d.startswith('.')]
         rel = os.path.relpath(top, worktree)
         if rel.count(os.sep) >= 3:
             dirs[:] = []
-        if 'package-lock.json' in files and 'package.json' in files:
+        if all(f in files for f in need):
             (found if rel == '.' or any(rel in c for c in cmds) else nested).append(rel)
     # コマンドが名前を出したディレクトリの下にある lockfile も対象にする (frontend の下の tools/lint など)
     return found + [n for n in nested if any(n.startswith(f + os.sep) for f in found if f != '.')]
@@ -352,6 +370,103 @@ def prepare_python(worktree, rel, store, notes):
     return ['--ro-bind', venv, venv, '--setenv', 'VIRTUAL_ENV', venv], venv + '/bin:'
 
 
+def flutter_sdk():
+    f = shutil.which('flutter')
+    return os.path.dirname(os.path.dirname(os.path.realpath(f))) if f else ''
+
+
+def load_yaml(data, name):
+    import yaml
+    if len(data) > PUB_MAX_FILE:
+        raise PrepError(f'{name} が {PUB_MAX_FILE >> 20}M を超えています。')
+    try:
+        y = yaml.safe_load(data)
+    except yaml.YAMLError:
+        raise PrepError(f'{name} を YAML として読めません。')
+    if not isinstance(y, dict):
+        raise PrepError(f'{name} が YAML のマッピングではありません。')
+    return y
+
+
+def check_pubspec(data, name):
+    """pub.dev の版指定と Flutter の SDK だけを許す。git・path・別の hosted を書いた依存と workspace は拒否する。"""
+    y = load_yaml(data, name)
+    if 'workspace' in y or 'resolution' in y:
+        raise PrepError(f'{name} の workspace と resolution は受け付けません。')
+    for sec in PUB_DEP_KEYS:
+        deps = y.get(sec) or {}
+        if not isinstance(deps, dict):
+            raise PrepError(f'{name} の {sec} の形が正しくありません。')
+        for k, v in deps.items():
+            ok = v is None or isinstance(v, str) or (isinstance(v, dict) and (
+                set(v) <= {'version'} or (set(v) == {'sdk'} and v['sdk'] == 'flutter')))
+            if not ok:
+                raise PrepError(f'{name} の {sec} の {k} は受け付けない形です (pub.dev の版指定と sdk: flutter だけを使えます)。')
+
+
+def check_publock(data, name):
+    """取得元が pub.dev (sha256 つき) か SDK の項目だけを許す。"""
+    pkgs = load_yaml(data, name).get('packages') or {}
+    if not isinstance(pkgs, dict):
+        raise PrepError(f'{name} の packages の形が正しくありません。')
+    for k, p in pkgs.items():
+        desc = p.get('description') if isinstance(p, dict) else None
+        if isinstance(p, dict) and p.get('source') == 'sdk' and desc == 'flutter':
+            continue
+        if not (isinstance(p, dict) and p.get('source') == 'hosted' and isinstance(desc, dict)
+                and desc.get('url') == PUB_HOSTED and re.fullmatch(r'[0-9a-f]{64}', str(desc.get('sha256', '')))):
+            raise PrepError(f'{name} の {k} の取得元は {PUB_HOSTED} (sha256 つき) か Flutter の SDK ではありません。')
+
+
+def prepare_flutter(worktree, rel, store, notes, sdk):
+    """pub get を取得用の sandbox で動かす。SDK は層を重ねて見せ、flutter_tools の解決結果など SDK への書き込みは d/sdk に受ける。
+    検証では SDK に d/sdk を重ね、その上の書き込みは捨てる。flutter_tools の依存が別の PUB_CACHE にあると、flutter はネットワークで解き直す。"""
+    src = os.path.join(worktree, rel)
+    spec = read_file(os.path.join(src, 'pubspec.yaml'), worktree)
+    check_pubspec(spec, f'{rel}/pubspec.yaml')
+    lock = b''
+    if os.path.lexists(os.path.join(src, 'pubspec.lock')):
+        lock = read_file(os.path.join(src, 'pubspec.lock'), worktree)
+        check_publock(lock, f'{rel}/pubspec.lock')
+    try:
+        sdk_version = read_file(os.path.join(sdk, 'bin/cache/flutter.version.json'))
+    except PrepError:
+        sdk_version = b''
+    key = hashlib.sha256(b'\0'.join([spec, lock, sdk.encode(), sdk_version])).hexdigest()
+    d = os.path.join(store, 'pub-' + key)
+    app, cache, layer = (os.path.join(d, x) for x in ('app', 'pub-cache', 'sdk'))
+    if ready(d):
+        notes.append(f'- 依存: {rel} の pub パッケージを保管から使いました。')
+    else:
+        start = time.time()
+        for x in (app, cache, layer, os.path.join(d, 'sdk-work')):
+            os.makedirs(x)
+        open(os.path.join(app, 'pubspec.yaml'), 'wb').write(spec)
+        if lock:
+            open(os.path.join(app, 'pubspec.lock'), 'wb').write(lock)
+        try:
+            fetch([d], app, ['flutter', 'pub', 'get', *(['--enforce-lockfile'] if lock else [])],
+                  [('PUB_CACHE', cache), ('FLUTTER_SUPPRESS_ANALYTICS', 'true')],
+                  ['--overlay-src', sdk, '--overlay', layer, os.path.join(d, 'sdk-work'), sdk], sdk + '/bin:')
+        finally:
+            rmtree(os.path.join(d, 'sdk-work'))
+        # pubspec.yaml の検査をすり抜けた取得元が無いかを、解決の結果でも確かめる
+        check_publock(read_file(os.path.join(app, 'pubspec.lock')), f'{rel} の pub get の結果 (pubspec.lock)')
+        if not os.path.isfile(os.path.join(app, '.dart_tool', 'package_config.json')):
+            raise PrepError(f'{rel} の pub get が .dart_tool/package_config.json を作りませんでした。')
+        open(os.path.join(d, '.complete'), 'w').close()
+        notes.append(f'- 依存: {rel} の pub パッケージを用意しました ({time.time() - start:.0f} 秒)。')
+    # 作業ツリーに lockfile が無ければ解決の結果を置き、.dart_tool を写す。flutter は lockfile が無いか pubspec.yaml より古いと pub get でネットワークへ出る
+    # (checkout は pubspec.lock を pubspec.yaml より先に書くので、コミットされた lockfile は時刻だけ新しくする)
+    q = shlex.quote
+    # flutter は時刻を秒で比べるので、pubspec.yaml と同じ秒に写すと古いと見なす
+    pre = (f'( cd {q(src)} && {{ [ "$(stat -c %Y pubspec.yaml)" -lt "$(date +%s)" ] || sleep 1; }} && {{ if [ -e pubspec.lock ]; then touch pubspec.lock; else cp {q(app)}/pubspec.lock pubspec.lock; fi; }}'
+           f' && rm -rf .dart_tool && cp -r {q(app)}/.dart_tool .dart_tool ) >/tmp/pub-init.log 2>&1'
+           f' || {{ echo {q(rel + " に pub の依存を置けませんでした")}; cat /tmp/pub-init.log; exit 1; }}\n')
+    binds = ['--overlay-src', sdk, '--overlay-src', layer, '--tmp-overlay', sdk, '--ro-bind', d, d]
+    return binds, [('PUB_CACHE', cache), ('FLUTTER_SUPPRESS_ANALYTICS', 'true')], pre
+
+
 def prepare_postgres(repo, notes):
     """Debian の PostgreSQL を apt-get download と dpkg -x で展開して保管し、起動の手順と接続先を返す。
     取得するパッケージは決まっていて worktree の内容に依らないので、別の sandbox には入れない (apt が署名を検査する)。"""
@@ -414,6 +529,14 @@ def prepare(worktree, cmds, notes):
     work = [('npm', r) for r in npm_dirs(worktree, cmds)]
     if repo in PYTHON_REQS and os.path.isfile(os.path.join(worktree, PYTHON_REQS[repo])):
         work.append(('python', PYTHON_REQS[repo]))
+    # 浅いものから選ぶ (os.walk の順は決まらない)
+    pubs, sdk = sorted(npm_dirs(worktree, cmds, ('pubspec.yaml',)), key=lambda r: (r != '.', r.count(os.sep), r)), flutter_sdk()
+    if pubs and not sdk:
+        notes.append('- 依存: flutter が PATH に無いので、pub の依存は用意していません。')
+    # shortcut: PUB_CACHE と SDK の層は 1 組しか重ねられないので、Flutter のプロジェクトは最初の 1 つだけ用意する。2 つ要るリポジトリが出たら保管を共有する形にする
+    if len(pubs) > 1:
+        notes.append(f'- 依存: pub の依存は {pubs[0]} だけ用意しました ({", ".join(pubs[1:])} は用意していません)。')
+    work += [('pub', r) for r in pubs[:1] if sdk]
     extra, env, pre = [], [], ''
     if repo in PG_REPOS:
         extra, env, pre = prepare_postgres(repo, notes)
@@ -426,6 +549,12 @@ def prepare(worktree, cmds, notes):
         prune(store)
         path = ''
         for kind, rel in work:
+            if kind == 'pub':
+                e, v, s = prepare_flutter(worktree, rel, store, notes, sdk)
+                extra += e; env += v; pre += s
+                if sdk + '/bin:' not in path:
+                    path = sdk + '/bin:' + path
+                continue
             e, p = (prepare_npm if kind == 'npm' else prepare_python)(worktree, rel, store, notes)
             extra += e; path = p + path
         return extra, path, env, pre

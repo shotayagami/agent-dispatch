@@ -232,5 +232,86 @@ class PrepareTest(unittest.TestCase):
         for d in (old, new, other): d.mkdir(parents=True); (d / '.complete').touch()
         os.utime(old / '.complete', (0, 0)); self.m.prune(str(s))
         self.assertFalse(old.exists()); self.assertTrue(new.exists()); self.assertTrue(other.exists())
+    def test_prune_removes_stale_pub_entries_with_overlay_workdirs(self):
+        s = self.r / 'store'; old = s / ('pub-' + 'c' * 64); w = old / 'sdk-work' / 'work'
+        w.mkdir(parents=True); (old / '.complete').touch(); os.utime(old / '.complete', (0, 0)); w.chmod(0)
+        self.m.prune(str(s)); self.assertFalse(old.exists())
+
+PUBSPEC = 'name: app\ndependencies:\n  flutter:\n    sdk: flutter\n  dio: ^5.7.0\n  any_pkg:\ndev_dependencies:\n  lints: {version: ^5.0.0}\n'
+def publock(**pkgs):
+    import json  # JSON は YAML としても読める
+    return json.dumps({'packages': {'flutter': {'source': 'sdk', 'description': 'flutter'},
+                                    'dio': {'source': 'hosted', 'description': {'name': 'dio', 'url': 'https://pub.dev', 'sha256': 'a' * 64}}, **pkgs}})
+
+class FlutterPrepareTest(unittest.TestCase):
+    def setUp(self):
+        self.m = load(); self.t = tempfile.TemporaryDirectory(); self.r = pathlib.Path(self.t.name)
+        self.wt = self.r / 'wt'; (self.wt / 'mobile').mkdir(parents=True); self.m.MIN_FREE = 0
+    def tearDown(self): self.t.cleanup()
+    def test_pubspec_accepts_pub_dev_and_flutter_sdk_only(self):
+        self.m.check_pubspec(PUBSPEC.encode(), 'p')
+        for bad in ('  x:\n    git: https://e.test/x.git\n', '  x:\n    path: ../x\n', '  x:\n    hosted: https://e.test\n    version: ^1.0.0\n',
+                    '  x:\n    sdk: dart\n'):
+            with self.subTest(bad=bad), self.assertRaises(self.m.PrepError):
+                self.m.check_pubspec((PUBSPEC + 'dependency_overrides:\n' + bad).encode(), 'p')
+        for bad in (PUBSPEC + 'workspace:\n  - a\n', PUBSPEC + 'resolution: workspace\n', '- a\n', 'a: [\n'):
+            with self.subTest(bad=bad), self.assertRaises(self.m.PrepError):
+                self.m.check_pubspec(bad.encode(), 'p')
+    def test_publock_accepts_pub_dev_with_sha256_and_flutter_sdk_only(self):
+        self.m.check_publock(publock().encode(), 'l')
+        for bad in ({'source': 'git', 'description': {'url': 'https://e.test/x.git'}},
+                    {'source': 'hosted', 'description': {'url': 'https://e.test', 'sha256': 'a' * 64}},
+                    {'source': 'hosted', 'description': {'url': 'https://pub.dev'}},
+                    {'source': 'path', 'description': {'path': '..'}}, {'source': 'sdk', 'description': 'dart'}, 'x'):
+            with self.subTest(bad=bad), self.assertRaises(self.m.PrepError):
+                self.m.check_publock(publock(x=bad).encode(), 'l')
+    def test_large_pub_yaml_is_refused_before_parsing(self):
+        with self.assertRaises(self.m.PrepError): self.m.check_publock(b'packages: [' + b'a,' * (1 << 20) + b'a]', 'l')
+    def test_pub_dir_with_a_quote_in_its_name_keeps_the_startup_step_parseable(self):
+        d = self.wt / 'a"b'; d.mkdir(); (d / 'pubspec.yaml').write_text(PUBSPEC)
+        def fake_fetch(rw, cwd, argv, env=(), extra=(), path_prefix=''):
+            (pathlib.Path(cwd) / 'pubspec.lock').write_text(publock()); (pathlib.Path(cwd) / '.dart_tool').mkdir()
+            (pathlib.Path(cwd) / '.dart_tool/package_config.json').write_text('{}')
+        self.m.fetch = fake_fetch; (self.r / 'store').mkdir()
+        _, _, pre = self.m.prepare_flutter(str(self.wt), 'a"b', str(self.r / 'store'), self.m.Notes(), '/opt/flutter')
+        self.assertEqual(subprocess.run(['bash', '-n', '-c', pre + 'true']).returncode, 0)
+    def test_pub_dirs_use_the_npm_rule(self):
+        for d in ('mobile', 'other'): (self.wt / d).mkdir(exist_ok=True); (self.wt / d / 'pubspec.yaml').write_text(PUBSPEC)
+        self.assertEqual(self.m.npm_dirs(str(self.wt), ['cd mobile && flutter test'], ('pubspec.yaml',)), ['mobile'])
+    def prepare(self, result_lock):
+        (self.wt / 'mobile/pubspec.yaml').write_text(PUBSPEC)
+        calls = []
+        def fake_fetch(rw, cwd, argv, env=(), extra=(), path_prefix=''):  # pub get の代わりに、lockfile と .dart_tool を作る
+            calls.append((cwd, argv, dict(env), list(extra), path_prefix))
+            self.assertIn(sorted(os.listdir(cwd)), (['pubspec.yaml'], ['pubspec.lock', 'pubspec.yaml']))  # 作業ツリーからは pubspec.yaml と lockfile だけを写す
+            (pathlib.Path(cwd) / 'pubspec.lock').write_text(result_lock); (pathlib.Path(cwd) / '.dart_tool').mkdir()
+            (pathlib.Path(cwd) / '.dart_tool/package_config.json').write_text('{}')
+            w = pathlib.Path(extra[-2]) / 'work'; w.mkdir(); w.chmod(0)  # overlayfs が残す作業ディレクトリ
+        self.m.fetch = fake_fetch; store = self.r / 'store'; store.mkdir(exist_ok=True)
+        return calls, self.m.prepare_flutter(str(self.wt), 'mobile', str(store), self.m.Notes(), '/opt/flutter')
+    def test_prepare_flutter_fetches_without_the_worktree_and_overlays_the_sdk(self):
+        calls, (binds, env, pre) = self.prepare(publock())
+        cwd, argv, fenv, extra, prefix = calls[0]
+        self.assertEqual(argv, ['flutter', 'pub', 'get']); self.assertEqual(prefix, '/opt/flutter/bin:')
+        self.assertEqual(extra[:3], ['--overlay-src', '/opt/flutter', '--overlay']); self.assertEqual(extra[-1], '/opt/flutter')
+        d = pathlib.Path(cwd).parent
+        self.assertFalse((d / 'sdk-work').exists()); self.assertTrue((d / '.complete').exists())
+        self.assertEqual(binds, ['--overlay-src', '/opt/flutter', '--overlay-src', str(d / 'sdk'), '--tmp-overlay', '/opt/flutter', '--ro-bind', str(d), str(d)])
+        self.assertEqual(dict(env)['PUB_CACHE'], fenv['PUB_CACHE']); self.assertEqual(fenv['PUB_CACHE'], str(d / 'pub-cache'))
+        # 各コマンドの前に lockfile と .dart_tool を作業ツリーへ写す
+        subprocess.run(['bash', '-c', pre], check=True)
+        self.assertTrue((self.wt / 'mobile/pubspec.lock').exists()); self.assertTrue((self.wt / 'mobile/.dart_tool/package_config.json').exists())
+    def test_prepare_flutter_rejects_a_resolution_from_another_source(self):
+        with self.assertRaises(self.m.PrepError):
+            self.prepare(publock(x={'source': 'git', 'description': {'url': 'https://e.test/x.git'}}))
+    def test_committed_pubspec_lock_is_checked_and_enforced(self):
+        (self.wt / 'mobile/pubspec.lock').write_text(publock(x={'source': 'path', 'description': {'path': '..'}}))
+        with self.assertRaises(self.m.PrepError): self.prepare(publock())
+        (self.wt / 'mobile/pubspec.lock').write_text(publock())
+        lock = self.wt / 'mobile/pubspec.lock'; os.utime(lock, (0, 0))
+        calls, (_, _, pre) = self.prepare(publock() + '\n'); self.assertEqual(calls[0][1], ['flutter', 'pub', 'get', '--enforce-lockfile'])
+        # コミットされた lockfile は中身を変えず、時刻だけ pubspec.yaml より新しくする
+        subprocess.run(['bash', '-c', pre], check=True)
+        self.assertEqual(lock.read_text(), publock()); self.assertGreater(lock.stat().st_mtime, (self.wt / 'mobile/pubspec.yaml').stat().st_mtime - 1)
 
 if __name__ == '__main__': unittest.main()
