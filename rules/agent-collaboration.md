@@ -67,6 +67,8 @@ Issue または PR にラベルを付けて、作業を依頼する。ラベル�
 
 - `agent:spec`: 仕様を作成して Issue にコメントする。リポジトリへの書き込みはしない。
 - `agent:impl`: Issue のコメントにある仕様に従って、worktree で実装し、PR を作る。そのあと、実装していない AI がレビューする。マージは人が行う。
+- `agent:impl-claude`: `agent:impl` と同じ手順で、最初から Claude が実装する。Claude が利用できなければ Codex に切り替える。
+- `agent:impl-gemini`: `agent:impl` と同じ手順で、Gemini（`agy`）が worktree の隔離コピーで実装する。Gemini が利用できなければ Codex、次に Claude に切り替える。
 - `agent:pr-fix`: 利用者が作った PR のレビュー指摘を修正する。既定ブランチと `base-branch` に書いたブランチ以外への PR、fork からの PR、他者作成の PR は対象外にする。
 - `agent:review`: 利用者が作った PR の差分をレビューして、PR にコメントする。
 - `agent:review-gemini`: 人が選んだ PR を、Gemini（`agy`）が 2 人目としてレビューし、PR にコメントする。`agy` は bwrap の中で PR head のコピーだけを読み、利用上限に当たってもほかの AI には切り替えない。
