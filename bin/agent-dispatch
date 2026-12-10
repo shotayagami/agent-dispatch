@@ -8,6 +8,9 @@
 #   agent:impl … Codex (6-Luna、6.1-Terra、6.2-Sol、6.2-Astra の順) が worktree で実装する。すべて利用できなければ Claude (Sonnet 5.5、Opus 5.5、Fable の順) を使う。
 #                agent-impl-ai codex-only 中は Claude へ切り替えない。
 #                この script がコミット・push・PR 作成を行い、実装していない AI がレビューする。マージは人が行う。
+#   agent:impl-claude … agent:impl の Claude 版。Claude (Sonnet 5.5 → Opus 5.5 → Fable) で実装し、利用できなければ Codex (agent:impl と同じ順) へ切り替える。
+#   agent:impl-gemini … agent:impl の Gemini 版。agy (neon-medium → neon-high → carbon-high → hydrogen-high) が隔離コピーで実装し、
+#                       利用できなければ agent:impl と同じく Codex → Claude へ切り替える。
 #   agent:pr-fix-gemini … agent:pr-fix の Gemini 版。agy (neon-medium → neon-high → carbon-high → hydrogen-high) で修正し、
 #                       利用できなければ Codex → Claude へ切り替える。
 #   agent:review … 利用者が作った PR を Claude (Opus 5.5、次に Fable) がレビューする。利用できなければ Codex (読み取りのみ) を使う。
@@ -21,7 +24,7 @@ set -u -o pipefail
 GH_OWNER="${AGENT_GH_OWNER:?AGENT_GH_OWNER に GitHub のオーナー名を設定してください}"
 GITEA_WEB="${AGENT_GITEA_WEB:?AGENT_GITEA_WEB に Gitea の URL (人に見せる側) を設定してください}"
 GITEA_GIT="${AGENT_GITEA_GIT:?AGENT_GITEA_GIT に Gitea の git / API の接続先を設定してください}"
-LABELS=(agent:spec-gemini agent:spec agent:impl agent:review agent:pr-fix-gemini agent:pr-fix agent:review-gemini)
+LABELS=(agent:spec-gemini agent:spec agent:impl agent:impl-claude agent:impl-gemini agent:review agent:pr-fix-gemini agent:pr-fix agent:review-gemini)
 SPEC_MODELS=(gpt-6.1-terra gpt-6.2-sol gpt-6.2-astra)  # Claude が利用できないときに順に試す
 GEMINI_SPEC_MODELS=(gemini-4-neon-medium gemini-4-neon-high gemini-4-carbon-high gemini-4-hydrogen-high)
 IMPL_MODEL=gpt-6-luna
@@ -118,7 +121,7 @@ count_use
 IMPL_CODEX_ONLY="$STATE/impl-codex-only" # impl のみ Codex 内で上位モデルへ切り替える (agent-impl-ai codex-only)
 REVIEW_CODEX="$STATE/review-by-codex"   # このファイルがある間は、レビューを最初から Codex が行う。Claude へは切り替えない (agent-spec-ai review-codex)
 if [[ -e $REVIEW_CODEX ]]; then REVIEW_WHO=codex; else REVIEW_WHO=claude; fi
-case $LABEL in agent:spec) WHO='claude (spec)';; agent:spec-gemini) WHO='gemini (spec)';; agent:review) WHO="$REVIEW_WHO (review)";; agent:review-gemini) WHO='gemini (review)';; agent:pr-fix-gemini) WHO='gemini (impl)';; *) WHO="codex (impl)";; esac
+case $LABEL in agent:spec) WHO='claude (spec)';; agent:spec-gemini) WHO='gemini (spec)';; agent:review) WHO="$REVIEW_WHO (review)";; agent:review-gemini) WHO='gemini (review)';; agent:pr-fix-gemini|agent:impl-gemini) WHO='gemini (impl)';; agent:impl-claude) WHO='claude (impl)';; *) WHO="codex (impl)";; esac
 echo "処理: $LABEL $FORGE $REPO#$NUM $TITLE"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 LOG="$STATE/$(date +%Y%m%dT%H%M%S)-${REPO//\//_}-$NUM.log"
@@ -605,7 +608,7 @@ $SPEC_YOMI$SPEC_KEEP
     printf '\n\n---\n完了: %s (spec)。判断待ちを次のコメントに書きました。決まるまで `agent:impl` ラベルを付けないでください。\n' "$SPEC_AI" >> .agent-spec-comment.md
     printf '\n\n---\n回答はこの Issue のコメントに書いてください。決まったら、仕様に反映してから `agent:impl` ラベルを付けてください。\n' >> "$WORK/decision.md"
   else
-    printf '\n\n---\n完了: %s (spec)。実装に進めるときは `agent:impl` ラベルを付けてください。\n' "$SPEC_AI" >> .agent-spec-comment.md
+    printf '\n\n---\n完了: %s (spec)。実装に進めるときは `agent:impl` ラベルを付けてください (Claude で実装するときは `agent:impl-claude`、Gemini なら `agent:impl-gemini`)。\n' "$SPEC_AI" >> .agent-spec-comment.md
   fi
   comment .agent-spec-comment.md || fail "仕様を Issue に投稿できませんでした。"
   if [[ -s $WORK/decision.md ]]; then
@@ -794,10 +797,10 @@ $PROMPT"
 $PROMPT"
   fi
 fi
-# まず agent:pr-fix-gemini なら Gemini (下位→上位) を試し、利用不可のときだけ Codex → Claude へ切り替える。
+# まず agent:pr-fix-gemini と agent:impl-gemini なら Gemini (下位→上位) を試し、利用不可のときだけ Codex → Claude へ切り替える。
 # Gemini は隔離コピー ($WORK/snap) にのみ書き込ませ、成功時だけ変更分を $WT へ反映する。
 IMPLEMENTER=codex; rc=1; GEMINI_PRFIX_HANDLED=0
-if [[ $LABEL == agent:pr-fix-gemini ]]; then
+if [[ $LABEL == agent:pr-fix-gemini || $LABEL == agent:impl-gemini ]]; then
   IMPLEMENTER=gemini
   GEMINI_PROMPT="$PROMPT
 
@@ -818,7 +821,7 @@ for p in sorted(snap.rglob('*')):
 pathlib.Path(sys.argv[2]).write_text(json.dumps(out))
 PY
     for gm in "${GEMINI_SPEC_MODELS[@]}"; do
-      [[ $gm == "${GEMINI_SPEC_MODELS[0]}" ]] || { echo "Gemini unavailable; retrying pr-fix with Gemini $gm" >>"$LOG"; gemini_prepare_snap "$WORK/snap" --from-wt || break; }
+      [[ $gm == "${GEMINI_SPEC_MODELS[0]}" ]] || { echo "Gemini unavailable; retrying ${LABEL#agent:} with Gemini $gm" >>"$LOG"; gemini_prepare_snap "$WORK/snap" --from-wt || break; }
       gemini_run_agy "$WORK/snap" "$gm" "$GEMINI_PROMPT" "$WORK/gemini-pr-fix-response.md" rw
       gy_rc=$?
       if (( gy_rc == 0 )); then
@@ -859,22 +862,24 @@ PY
       cp "$WORK/gemini-pr-fix-response.md" "$WT/.agent-impl-report.md"
     fi
   else
-    echo "Gemini unavailable; switching pr-fix to Codex" >>"$LOG"
+    echo "Gemini unavailable; switching ${LABEL#agent:} to Codex" >>"$LOG"
     IMPLEMENTER=codex; WHO='codex (impl)'
   fi
 fi
-if (( GEMINI_PRFIX_HANDLED == 0 )); then
-for IMPL_USED in "$IMPL_MODEL" "${IMPL_FALLBACK_MODELS[@]}"; do
-  [[ $IMPL_USED == "$IMPL_MODEL" ]] || echo "Codex unavailable; retrying with Codex $IMPL_USED" >>"$LOG"
-  if codex_result 20m -m "$IMPL_USED" -s workspace-write -c 'approval_policy="never"' -C "$WT" -o "$WORK/codex-last.txt" "$PROMPT"; then
-    rc=0; break
-  fi
-  rc=$AI_RC
-  [[ $rc == 0 ]] && rc=1
-  unavailable "$AI_RC" "$WORK/ai-errors" && clean_for_fallback || break
-done
-if (( rc != 0 )) && [[ ! -e $IMPL_CODEX_ONLY ]] && unavailable "$AI_RC" "$WORK/ai-errors" && clean_for_fallback; then
-  echo "Codex unavailable; switching implementation to Claude" >>"$LOG"
+impl_codex() {  # 成功で 0。rc に結果を入れる
+  IMPLEMENTER=codex; WHO='codex (impl)'
+  for IMPL_USED in "$IMPL_MODEL" "${IMPL_FALLBACK_MODELS[@]}"; do
+    [[ $IMPL_USED == "$IMPL_MODEL" ]] || echo "Codex unavailable; retrying with Codex $IMPL_USED" >>"$LOG"
+    if codex_result 20m -m "$IMPL_USED" -s workspace-write -c 'approval_policy="never"' -C "$WT" -o "$WORK/codex-last.txt" "$PROMPT"; then
+      rc=0; return 0
+    fi
+    rc=$AI_RC
+    [[ $rc == 0 ]] && rc=1
+    unavailable "$AI_RC" "$WORK/ai-errors" && clean_for_fallback || return 1
+  done
+  return 1
+}
+impl_claude() {  # 成功で 0。rc に結果を入れる
   IMPLEMENTER=claude; WHO='claude (impl)'
   CLAUDE_PROMPT="$PROMPT
 
@@ -883,7 +888,17 @@ yomiyasu で推敲するときは、最終稿を .agent-impl-report.md に直接
   if claude_models 20m clean_for_fallback "${CLAUDE_IMPL_MODELS[@]}" -- -p "$CLAUDE_PROMPT" --append-system-prompt "$(ROLE impl)" --restricted --strict-mcp-config \
     --tools "Read,Grep,Glob,Edit,Write,Skill" --allowedTools "Read Grep Glob Edit Write Skill" \
     --permission-mode dontAsk --max-budget-usd 3; then rc=0; else rc=$AI_RC; [[ $rc == 0 ]] && rc=1; fi
-fi
+  (( rc == 0 ))
+}
+# agent:impl-claude は Claude から始め、利用できなければ Codex へ。ほかは Codex から始め、利用できなければ Claude へ (codex-only 中を除く)。
+if (( GEMINI_PRFIX_HANDLED == 0 )); then
+  if [[ $LABEL == agent:impl-claude ]]; then
+    if ! impl_claude && unavailable "$AI_RC" "$WORK/ai-errors" && clean_for_fallback; then
+      echo "Claude unavailable; switching implementation to Codex" >>"$LOG"; impl_codex
+    fi
+  elif ! impl_codex && [[ ! -e $IMPL_CODEX_ONLY ]] && unavailable "$AI_RC" "$WORK/ai-errors" && clean_for_fallback; then
+    echo "Codex unavailable; switching implementation to Claude" >>"$LOG"; impl_claude
+  fi
 fi
 
 (( rc == 0 )) || fail "$IMPLEMENTER が実装を完了できませんでした (rc=$rc)。途中の作業を保持しました。worktree $WT とログ $LOG を確かめてください。"

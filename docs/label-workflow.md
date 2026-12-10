@@ -31,6 +31,8 @@ GitHub と Gitea の Issue や PR にラベルを付けると、実行ホスト�
 |---|---|---|---|
 | `agent:spec` | Issue | Claude の `claude-opus-5-5`、次に `fable`。使えなければ Codex の `gpt-6.1-terra`、`gpt-6.2-sol`、`gpt-6.2-astra` の順 | 仕様を Issue にコメントする |
 | `agent:impl` | Issue（仕様のコメントがあるもの） | Codex の `gpt-6-luna`。切り替えは後述 | worktree で実装し、PR を作ってレビューまで進める |
+| `agent:impl-claude` | Issue（仕様のコメントがあるもの） | Claude の `claude-sonnet-5-5`、`claude-opus-5-5`、`fable` の順。使えなければ Codex（`agent:impl` と同じ順） | `agent:impl` と同じ |
+| `agent:impl-gemini` | Issue（仕様のコメントがあるもの） | Gemini（`agy`）の `gemini-4-neon-medium`、`gemini-4-neon-high`、`gemini-4-carbon-high`、`gemini-4-hydrogen-high` の順。使えなければ Codex、次に Claude | `agent:impl` と同じ |
 | `agent:pr-fix` | 利用者が作った PR | `agent:impl` と同じ | 既存 PR のブランチに修正を push し、PR に報告する |
 | `agent:review` | 利用者が作った PR | 既定は Claude。使えなければ Codex | 差分のレビューを PR にコメントする |
 | `agent:review-gemini` | 利用者が作った PR のうち、人が選んだもの | Gemini（Antigravity CLI の `agy`、`gemini-4-neon-high`）。ほかの AI には切り替えない | 2 人目のレビューを PR にコメントする |
@@ -76,6 +78,10 @@ GitHub と Gitea の Issue や PR にラベルを付けると、実行ホスト�
 4. 変更されたファイルを名前で指定して add し、`feat: <タイトル> (#番号)` でコミットして push する。PR の本文は報告に `Closes #番号` を足したものである。
 5. `.github/workflows/` か `.gitea/workflows/` を変える差分は push せずに中断する。変更が空のときも中断し、`## 判断待ち` が報告にあればそれを添える。
 6. 実装していない AI が差分をレビューして PR にコメントし、完了のコメントと ntfy で知らせる。作業用の `.agent-*` ファイルはログの横の `<ログ>.files/` に移す。
+
+### agent:impl-claude と agent:impl-gemini
+
+`agent:impl` と同じ手順で、2. で最初に起動する AI だけを変える。`agent:impl-claude` は Claude を `--restricted` で起動し、ファイルの読み書きだけで実装させる。`agent-impl-ai codex-only` が有効でも Claude から始める。`agent:impl-gemini` は worktree のコピーを作り、指示ファイルとリンク、秘密情報らしい文字列のあるファイルを除いてから、bwrap の中の `agy` にそのコピーだけを読み書きさせる。シェル、URL、MCP は使わせない。成功したときだけ、コピーで変わったファイルを worktree に写す。どちらも、最初の AI が利用上限や認証エラーで使えないと確かめられたときだけ、表の順に切り替える。検証に失敗したときに直させるのは Codex だけで、Claude と Gemini が実装したときは検証を 1 回実行して結果を記録する。
 
 ### agent:pr-fix
 

@@ -17,6 +17,8 @@ if [[ -e $D/impl-codex-only ]]; then
 else
   echo "impl: gpt-6-luna → gpt-6.1-terra → gpt-6.2-sol → gpt-6.2-astra。すべて利用不可なら claude-sonnet-5-5 → claude-opus-5-5 → fable"
 fi
+echo "impl-claude: agent:impl-claude を付けた Issue だけ claude-sonnet-5-5 → claude-opus-5-5 → fable。利用不可なら codex (gpt-6-luna → gpt-6.1-terra → gpt-6.2-sol → gpt-6.2-astra)"
+echo "impl-gemini: agent:impl-gemini を付けた Issue だけ gemini-4-neon-medium → gemini-4-neon-high → gemini-4-carbon-high → gemini-4-hydrogen-high。利用不可なら impl と同じ順 (codex → claude)"
 if [[ -e $R ]]; then echo "review: codex。利用不可なら claude (claude-opus-5-5 → fable)"
 else echo "review: 実装していない AI (agent:review は claude)。claude は claude-opus-5-5 → fable。利用不可ならもう片方の AI"; fi
 echo "review-gemini: agent:review-gemini を付けた PR だけ gemini-4-neon-high (agy)。利用上限ならほかの AI に切り替えずに中断"
