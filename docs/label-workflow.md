@@ -30,10 +30,12 @@ GitHub と Gitea の Issue や PR にラベルを付けると、実行ホスト�
 | ラベル | 付ける先 | 担当 | 結果 |
 |---|---|---|---|
 | `agent:spec` | Issue | Claude の `claude-opus-5-5`、次に `fable`。使えなければ Codex の `gpt-6.1-terra`、`gpt-6.2-sol`、`gpt-6.2-astra` の順 | 仕様を Issue にコメントする |
+| `agent:spec-gemini` | Issue | Gemini（`agy`）の `gemini-4-neon-medium`、`gemini-4-neon-high`、`gemini-4-carbon-high`、`gemini-4-hydrogen-high` の順。使えなければ Claude の `claude-sonnet-5-5`、`claude-opus-5-5`、`fable`、次に Codex | `agent:spec` と同じ |
 | `agent:impl` | Issue（仕様のコメントがあるもの） | Codex の `gpt-6-luna`。切り替えは後述 | worktree で実装し、PR を作ってレビューまで進める |
 | `agent:impl-claude` | Issue（仕様のコメントがあるもの） | Claude の `claude-sonnet-5-5`、`claude-opus-5-5`、`fable` の順。使えなければ Codex（`agent:impl` と同じ順） | `agent:impl` と同じ |
 | `agent:impl-gemini` | Issue（仕様のコメントがあるもの） | Gemini（`agy`）の `gemini-4-neon-medium`、`gemini-4-neon-high`、`gemini-4-carbon-high`、`gemini-4-hydrogen-high` の順。使えなければ Codex、次に Claude | `agent:impl` と同じ |
 | `agent:pr-fix` | 利用者が作った PR | `agent:impl` と同じ | 既存 PR のブランチに修正を push し、PR に報告する |
+| `agent:pr-fix-gemini` | 利用者が作った PR | `agent:impl-gemini` と同じ | `agent:pr-fix` と同じ |
 | `agent:review` | 利用者が作った PR | 既定は Claude。使えなければ Codex | 差分のレビューを PR にコメントする |
 | `agent:review-gemini` | 利用者が作った PR のうち、人が選んだもの | Gemini（Antigravity CLI の `agy`、`gemini-4-neon-high`）。ほかの AI には切り替えない | 2 人目のレビューを PR にコメントする |
 
@@ -125,6 +127,8 @@ Claude は `claude-opus-5-5`（利用できなければ `fable`）を `--restric
 
 `review-by-codex` が有効な間は、レビューを最初から Codex が行い、Codex が使えなければ Claude に切り替える。実装と同じ AI がレビューしたときは、コメントにその旨が付く。
 
+`gemini-spec-review` が有効な間は、`agent:spec` を `agent:spec-gemini` と同じ順で処理し、`agent:review` と impl の後のレビューを最初に Gemini（`gemini-4-neon-high`）が行う。Gemini のレビューが未実施に終わったときは、利用上限、秘密情報の検出、時間切れなど理由を問わず、上の表の順でレビューし、Gemini が未実施だった理由をコメントに書く。Gemini が実装した PR（`agent:impl-gemini` と `agent:pr-fix-gemini`）のレビューには、実装者と別の AI にするため Gemini を使わない。`agent:review-gemini` はこの設定の影響を受けない。
+
 切り替えるのは、利用上限、認証エラー、過負荷、コマンドが起動できないことを確認できた場合に限る。承認や安全上の拒否、時間切れ、原因が不明な失敗では切り替えない。impl では、途中の変更や生成物が worktree に残っている場合も切り替えない。
 
 切り替えのコマンドは次のとおりである。状態は `~/.local/state/agent-dispatch/` にあるファイルの有無で決まる。
@@ -133,6 +137,7 @@ Claude は `claude-opus-5-5`（利用できなければ `fable`）を `--restric
 |---|---|---|
 | `agent-impl-ai codex-only` / `default` / `status` | `impl-codex-only` | impl で Codex のモデルがすべて使えないときに、Claude へ切り替えるか |
 | `agent-spec-ai review-codex` / `review-claude` / `status` | `review-by-codex` | レビューを最初から Codex にするか、既定に戻すか |
+| `agent-spec-ai gemini-on` / `gemini-off` | `gemini-spec-review` | spec とレビューを Gemini に先に任せるか、元に戻すか |
 
 2026-11-21 に `agent-spec-ai status` で確認した現在の状態は、impl が `default`（Claude へ切り替える）、review が既定（Claude）である。
 

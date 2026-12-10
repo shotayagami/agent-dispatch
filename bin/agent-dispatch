@@ -17,6 +17,9 @@
 #                  state の review-by-codex ファイルがある間は、agent:impl の後のレビューも含め、最初から Codex が行う (agent-spec-ai review-codex)。
 #                  レビューも先の AI が利用できなければもう片方に切り替え、実装と同じ AI になったらその旨を注記する。
 #   agent:review-gemini … 人が指定した PR だけを Gemini (Antigravity CLI の agy) が 2 人目としてレビューする。ほかの AI には切り替えない。
+#   state の gemini-spec-review ファイルがある間は (agent-spec-ai gemini-on)、agent:spec を agent:spec-gemini と同じ順で、
+#   agent:review と agent:impl の後のレビューを Gemini で行う。Gemini のレビューが未実施に終われば (理由を問わず)、いつもの順へ切り替える。
+#   Gemini が実装した PR (agent:impl-gemini / agent:pr-fix-gemini) のレビューは、独立させるためいつもの順のままにする。
 # エージェントには forge の道具も資格情報も渡さない。投稿・push はこの script が行う。
 # 1 回の起動で 1 件だけ処理する。拾った Issue からはラベルを外すので、二重には拾わない。
 # 使い方: agent-dispatch [--dry-run]   (--dry-run は候補を表示するだけ)
@@ -120,8 +123,10 @@ fi
 count_use
 IMPL_CODEX_ONLY="$STATE/impl-codex-only" # impl のみ Codex 内で上位モデルへ切り替える (agent-impl-ai codex-only)
 REVIEW_CODEX="$STATE/review-by-codex"   # このファイルがある間は、レビューを最初から Codex が行う。Claude へは切り替えない (agent-spec-ai review-codex)
-if [[ -e $REVIEW_CODEX ]]; then REVIEW_WHO=codex; else REVIEW_WHO=claude; fi
-case $LABEL in agent:spec) WHO='claude (spec)';; agent:spec-gemini) WHO='gemini (spec)';; agent:review) WHO="$REVIEW_WHO (review)";; agent:review-gemini) WHO='gemini (review)';; agent:pr-fix-gemini|agent:impl-gemini) WHO='gemini (impl)';; agent:impl-claude) WHO='claude (impl)';; *) WHO="codex (impl)";; esac
+GEMINI_SR="$STATE/gemini-spec-review"   # このファイルがある間は、仕様作成とレビューを Gemini が先に行う (agent-spec-ai gemini-on)
+if [[ -e $GEMINI_SR ]]; then REVIEW_WHO=gemini; elif [[ -e $REVIEW_CODEX ]]; then REVIEW_WHO=codex; else REVIEW_WHO=claude; fi
+if [[ -e $GEMINI_SR ]]; then SPEC_WHO=gemini; else SPEC_WHO=claude; fi
+case $LABEL in agent:spec) WHO="$SPEC_WHO (spec)";; agent:spec-gemini) WHO='gemini (spec)';; agent:review) WHO="$REVIEW_WHO (review)";; agent:review-gemini) WHO='gemini (review)';; agent:pr-fix-gemini|agent:impl-gemini) WHO='gemini (impl)';; agent:impl-claude) WHO='claude (impl)';; *) WHO="codex (impl)";; esac
 echo "処理: $LABEL $FORGE $REPO#$NUM $TITLE"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 LOG="$STATE/$(date +%Y%m%dT%H%M%S)-${REPO//\//_}-$NUM.log"
@@ -342,7 +347,15 @@ PY
 # 実装していない AI でレビューし、結果を PR に投稿する (agent:impl の後と agent:review で共有)。
 # カレントは PR の head をチェックアウトした作業ツリー。判定は REVIEW に入る。投稿できなければ戻り値 1。
 review() {  # review <PR 番号> <PR の基準ブランチ> <作業ツリーにある資料の説明>
-  local head rules=''
+  local head rules='' grc gemini_skip=''
+  # Gemini 優先の間は先に Gemini で見る。Gemini のレビューが未実施に終わったら (利用不可、秘密情報の検出、時間切れ、投稿の失敗を問わず)、
+  # 下のいつもの順へ切り替える (2026-12-11 の利用者の指示)。agent:review-gemini はこの関数を通らないので切り替えない。
+  if [[ -e $GEMINI_SR && ${IMPLEMENTER:-} != gemini ]]; then
+    gemini_review "$1" "$2" && return 0
+    grc=$?; gemini_skip="$REVIEW"
+    echo "gemini review not done (rc=$grc); switching review: $REVIEW" >>"$LOG"
+    rm -f .agent-review.md
+  fi
   head="$(git rev-parse HEAD)"   # レビューは commit に結びつける。後から push されたら、この結果は古い
   git diff "origin/$2...HEAD" > .agent-diff.patch
   # レビューの観点は、レビューされる変更が書き換えられない基準ブランチの REVIEW.md だけを使う
@@ -387,10 +400,11 @@ $review_bash"
     echo "$ai unavailable; switching review" >>"$LOG"
   done
   if [[ -z $reviewer ]]; then
-    REVIEW="独立レビューは未実施 (ログ $LOG)"; return 1
+    REVIEW="独立レビューは未実施${gemini_skip:+ (Gemini: $gemini_skip)} (ログ $LOG)"; return 1
   fi
   printf '\n\n---\nレビュー: %s (対象コミット %s。これより後の push は見ていません)。マージは人が行います。\n' "$reviewer" "${head:0:12}" >> .agent-review.md
   [[ $reviewer == "${IMPLEMENTER:-}" ]] && printf '注意: 実装と同じ AI (%s) によるレビューで、独立レビューではありません。\n' "$reviewer" >> .agent-review.md
+  [[ -n $gemini_skip ]] && printf '注意: Gemini のレビューが未実施だったため、%s がレビューしました (Gemini: %s)。\n' "$reviewer" "$gemini_skip" >> .agent-review.md
   comment .agent-review.md "$1" || { REVIEW="レビューを PR に投稿できませんでした (ログ $LOG)"; return 1; }
   REVIEW="$(grep -o '判定: *[^ ]*' .agent-review.md | tail -1)"; REVIEWER=$reviewer
 }
@@ -536,7 +550,7 @@ $SPEC_YOMI$SPEC_KEEP
 - 許可されていない操作が拒否されたら、言い換えて再試行せず、そのことを未決事項に書く。"
   # Claude には Bash を渡さない。--restricted がファイル操作を作業ディレクトリに閉じ込めるが、Bash には効かないため。
   CLAUDE_PROMPT="${PROMPT/"$SPEC_BASH"/- Bash は使えない。ファイルの中身は Read、検索は Grep と Glob で読む。git の履歴は見られない。}"
-  if [[ $LABEL == agent:spec-gemini ]]; then
+  if [[ $LABEL == agent:spec-gemini || -e $GEMINI_SR ]]; then
     SPEC_AI=gemini
     GEMINI_OK=0
     GEMINI_PROMPT="${PROMPT/結果を .agent-spec-comment.md に Write で書いてください。/結果の本文だけを日本語で最終回答として出力してください。}"
@@ -628,9 +642,10 @@ fi
 # 1 件に約 10 分と 20〜40 万トークンかかり、5 件ほどで 5 時間の枠を使い切った (2026-12-07、gemini-4-carbon-high での実測。12-07 に利用者の判断で neon-high に下げた)。上限でもほかの AI には切り替えない。
 GEMINI_MODEL=gemini-4-neon-high
 gemini_review() {  # gemini_review <PR 番号> <PR の基準ブランチ>
-  local head snap="$WORK/snap" denied prompt
+  local head snap="$WORK/snap" denied prompt rc
   head="$(git rev-parse HEAD)"
-  gemini_prepare_snap "$snap" "$2" || { REVIEW="$GEMINI_ERR"; return 1; }
+  # 戻り値は gemini_prepare_snap / gemini_run_agy と同じ (2 = 利用不可)。review() が切り替えの判断に使う
+  gemini_prepare_snap "$snap" "$2" || { rc=$?; REVIEW="$GEMINI_ERR"; return $rc; }
   prompt="作業ディレクトリは $REPO の PR #$1 の head を書き出したコピーです。.agent-issue.md に PR のタイトル・本文・コメントと、PR が閉じる Issue の内容があります。.agent-diff.patch に PR の差分 (基準は $2) があります。
 差分をレビューし、結果の本文だけを日本語で最終回答として出力してください。
 
@@ -640,7 +655,7 @@ gemini_review() {  # gemini_review <PR 番号> <PR の基準ブランチ>
 - 指摘は重い順に、ファイルと行、何が起きるかを具体的に書く。確かめられなかったことは推測で埋めず、その旨を書く。
 - シェル、ネットワーク、ファイルの書き込みは使えない。ファイルの読み取りと検索だけで調べる。
 - 冒頭に「## レビュー」と見出しを付け、最後に「判定: 問題なし / 要修正」のどちらかを書く。"
-  gemini_run_agy "$snap" "$GEMINI_MODEL" "$prompt" ".agent-review.md" || { REVIEW="$GEMINI_ERR"; return 1; }
+  gemini_run_agy "$snap" "$GEMINI_MODEL" "$prompt" ".agent-review.md" || { rc=$?; REVIEW="$GEMINI_ERR"; return $rc; }
   grep -q '判定:' .agent-review.md || { REVIEW="Gemini がレビューを最後まで書けませんでした (rc=$AI_RC、status=${GEMINI_STATUS:-なし}。ログ $LOG)"; return 1; }
   # pr-fix は PR のコメントの最後の verify の囲みを実行するので、Gemini の出力の囲みは実行されない名前にする
   sed -i 's/^\([[:space:]]*\)```verify/\1```text/' .agent-review.md
