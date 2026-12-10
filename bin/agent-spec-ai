@@ -1,15 +1,20 @@
 #!/bin/bash
 # agent:spec の担当は Claude Opus を優先し、利用不可なら Codex Terra、Sol、Astra の順で再試行する。
-# 使い方: agent-spec-ai [review-codex|review-claude|status]
+# 使い方: agent-spec-ai [review-codex|review-claude|gemini-on|gemini-off|status]
+# gemini-on の間は、agent:spec と agent:review、agent:impl の後のレビューを Gemini が先に行う (gemini-off で戻す)。
 # レビューの担当だけを切り替える。実装の切り替えは agent-impl-ai を使う。
 D="${XDG_STATE_HOME:-$HOME/.local/state}/agent-dispatch"
 R="$D/review-by-codex"
+G="$D/gemini-spec-review"
 case "${1:-status}" in
   review-codex)  mkdir -p "$D" && touch "$R" ;;
   review-claude) rm -f "$R" ;;
+  gemini-on)  mkdir -p "$D" && touch "$G" ;;
+  gemini-off) rm -f "$G" ;;
   status) ;;
-  *) echo "使い方: agent-spec-ai [review-codex|review-claude|status]" >&2; exit 2 ;;
+  *) echo "使い方: agent-spec-ai [review-codex|review-claude|gemini-on|gemini-off|status]" >&2; exit 2 ;;
 esac
+[[ -e $G ]] && echo "gemini-on: agent:spec は spec-gemini と同じ順、agent:review と impl 後のレビューは gemini-4-neon-high が先。spec は Gemini が利用不可なら、レビューは Gemini のレビューが未実施なら (理由を問わず) 下のいつもの順。Gemini が実装した PR のレビューは対象外 (gemini-off で戻す)"
 echo "spec: claude-opus-5-5 → fable。利用不可なら codex (gpt-6.1-terra → gpt-6.2-sol → gpt-6.2-astra)。いずれも利用できなければ報告して停止"
 echo "spec-gemini: agent:spec-gemini を付けた Issue だけ gemini-4-neon-medium → gemini-4-neon-high → gemini-4-carbon-high → gemini-4-hydrogen-high。利用不可なら claude (claude-sonnet-5-5 → claude-opus-5-5 → fable) → codex (gpt-6.1-terra → gpt-6.2-sol → gpt-6.2-astra)"
 if [[ -e $D/impl-codex-only ]]; then
